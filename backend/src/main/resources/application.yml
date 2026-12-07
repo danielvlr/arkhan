@@ -1,0 +1,47 @@
+server:
+  port: 8080
+  error:
+    include-message: never
+    include-stacktrace: never
+
+spring:
+  application:
+    name: outage-explorer
+  jackson:
+    default-property-inclusion: non_null
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+
+app:
+  # Empty = data/ at the repository root (same rule as the loader).
+  data-dir: ${OUTAGE_DATA_DIR:}
+  auth:
+    # Signs the bearer tokens. Empty = a random secret per start (tokens die with the process).
+    token-secret: ${AUTH_TOKEN_SECRET:}
+    token-ttl: 8h
+    # One seeded test account per persona. These are demo credentials, documented in the README;
+    # override them through the environment anywhere that is not a developer laptop.
+    users:
+      - username: viewer
+        password: ${SEED_VIEWER_PASSWORD:viewer-demo}
+        role: VIEWER
+      - username: analyst
+        password: ${SEED_ANALYST_PASSWORD:analyst-demo}
+        role: ANALYST
+      - username: admin
+        password: ${SEED_ADMIN_PASSWORD:admin-demo}
+        role: ADMIN
+  query:
+    max-rows: 1000
+    timeout-seconds: 15
+    memory-limit: 1GB
+    threads: 2
+    max-sql-length: 20000
+    max-page-size: 500

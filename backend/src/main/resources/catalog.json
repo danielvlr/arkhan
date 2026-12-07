@@ -1,0 +1,188 @@
+[
+  {
+    "name": "metric_fleet_offline_daily",
+    "title": "Fleet capacity offline, daily",
+    "description": "Share of total U.S. nuclear fleet capacity that is offline, one row per calendar day. Days EIA did not publish are kept with has_data = false.",
+    "sensitivity": "NATIONAL",
+    "grain": "one row per calendar day",
+    "orderBy": ["period"],
+    "periodColumn": "period",
+    "facilityColumn": null,
+    "columns": {
+      "period": "Calendar day.",
+      "has_data": "False when EIA published nothing for this day; the measures are then NULL.",
+      "source": "Which grain the figures were summed from: generator (normal) or national (fallback).",
+      "capacity_mw": "Total capacity of every unit EIA listed that day, in MW. Seasonal: ratings change on 04-01 and 10-01.",
+      "outage_mw": "Total capacity offline that day, in MW.",
+      "offline_share_pct": "100 * outage_mw / capacity_mw. The US-08 metric.",
+      "units_reporting": "Number of generating units EIA listed that day.",
+      "units_fully_offline": "Units at 100% outage that day.",
+      "long_outage_capacity_mw": "Capacity of units that have been at 100% outage for 365 or more consecutive reported days.",
+      "offline_share_excl_long_outage_pct": "The share with long-outage units removed from both outage and capacity.",
+      "national_route_pct": "The same share computed from EIA's national route, for comparison.",
+      "capacity_gap_vs_national_mw": "Generator-grain capacity minus the national route's capacity.",
+      "outage_gap_vs_national_mw": "Generator-grain outage minus the national route's outage."
+    },
+    "metric": {
+      "name": "Share of fleet capacity offline",
+      "column": "offline_share_pct",
+      "definition": "100 * sum(outage_mw) / sum(capacity_mw), summed over every generating unit EIA published for the day. A ratio of sums, not an average of unit percentages.",
+      "caveats": [
+        "The denominator is seasonal: unit ratings change every 04-01 and 10-01 (about 2.4% of fleet capacity).",
+        "Units stay listed at 100% outage long after they stop for good; offline_share_excl_long_outage_pct removes units at 100% for 365+ reported days.",
+        "Some units are missing from the publication on some days; units_reporting shows when the unit list changed.",
+        "Days with has_data = false were not published by EIA and are not interpolated."
+      ]
+    }
+  },
+  {
+    "name": "fact_national_outage",
+    "title": "National outages, daily",
+    "description": "Fleet-wide capacity and outage per day, as published by EIA's national route.",
+    "sensitivity": "NATIONAL",
+    "grain": "one row per published day",
+    "orderBy": ["period"],
+    "periodColumn": "period",
+    "facilityColumn": null,
+    "columns": {
+      "period": "Published day.",
+      "capacity_mw": "Fleet capacity, in MW.",
+      "outage_mw": "Fleet capacity offline, in MW.",
+      "outage_pct": "100 * outage_mw / capacity_mw, recomputed.",
+      "percent_outage_reported": "EIA's own percentOutage (rounded to two decimals)."
+    }
+  },
+  {
+    "name": "fact_facility_outage",
+    "title": "Facility outages, daily",
+    "description": "Capacity and outage per plant per day, as published, with the sum of the plant's generators beside it.",
+    "sensitivity": "DETAIL",
+    "grain": "one row per day and facility",
+    "orderBy": ["period", "facility_id"],
+    "periodColumn": "period",
+    "facilityColumn": "facility_id",
+    "columns": {
+      "period": "Published day.",
+      "facility_id": "EIA plant code.",
+      "capacity_mw": "Plant capacity, in MW.",
+      "outage_mw": "Plant capacity offline, in MW.",
+      "outage_pct": "100 * outage_mw / capacity_mw, recomputed. NULL when capacity is 0.",
+      "percent_outage_reported": "EIA's own percentOutage.",
+      "generators_reporting": "Generator rows for this plant and day.",
+      "generator_capacity_mw": "Sum of those generators' capacity.",
+      "generator_outage_mw": "Sum of those generators' outage.",
+      "capacity_gap_mw": "Plant capacity minus the generator sum.",
+      "outage_gap_mw": "Plant outage minus the generator sum."
+    }
+  },
+  {
+    "name": "fact_generator_outage",
+    "title": "Generator outages, daily",
+    "description": "Capacity and outage per generating unit per day. The finest grain, and the source of every aggregate.",
+    "sensitivity": "DETAIL",
+    "grain": "one row per day, facility and generator",
+    "orderBy": ["period", "facility_id", "generator_id"],
+    "periodColumn": "period",
+    "facilityColumn": "facility_id",
+    "columns": {
+      "period": "Published day.",
+      "facility_id": "EIA plant code.",
+      "generator_id": "Unit number within the plant (1 to 4). Not unique across plants.",
+      "capacity_mw": "Unit capacity, in MW.",
+      "outage_mw": "Unit capacity offline, in MW.",
+      "outage_pct": "100 * outage_mw / capacity_mw, recomputed. NULL when capacity is 0.",
+      "percent_outage_reported": "EIA's own percentOutage. Kept for comparison, never used in calculations.",
+      "is_full_outage": "True when the whole unit is offline.",
+      "full_outage_streak_days": "Consecutive reported days at 100% outage, ending on this row."
+    }
+  },
+  {
+    "name": "dim_facility",
+    "title": "Facilities",
+    "description": "One row per plant seen in the facility or generator route.",
+    "sensitivity": "DETAIL",
+    "grain": "one row per facility",
+    "orderBy": ["facility_id"],
+    "periodColumn": null,
+    "facilityColumn": "facility_id",
+    "columns": {
+      "facility_id": "EIA plant code.",
+      "facility_name": "Most recent name EIA published for the plant.",
+      "first_period": "First day the plant was listed.",
+      "last_period": "Last day the plant was listed.",
+      "days_reported": "Days with at least one row.",
+      "generator_count": "Distinct generators ever listed for the plant.",
+      "in_facility_route": "Seen in the facility route.",
+      "in_generator_route": "Seen in the generator route.",
+      "is_active": "Listed on the latest published day."
+    }
+  },
+  {
+    "name": "dim_generator",
+    "title": "Generators",
+    "description": "One row per generating unit.",
+    "sensitivity": "DETAIL",
+    "grain": "one row per facility and generator",
+    "orderBy": ["facility_id", "generator_id"],
+    "periodColumn": null,
+    "facilityColumn": "facility_id",
+    "columns": {
+      "facility_id": "EIA plant code.",
+      "generator_id": "Unit number within the plant.",
+      "first_period": "First day the unit was listed.",
+      "last_period": "Last day the unit was listed.",
+      "days_reported": "Days the unit was listed.",
+      "days_absent": "Published days between first and last on which the unit had no row.",
+      "latest_capacity_mw": "Capacity on the last listed day.",
+      "max_capacity_mw": "Largest capacity ever listed.",
+      "is_active": "Listed on the latest published day."
+    }
+  },
+  {
+    "name": "dq_reconciliation_daily",
+    "title": "Reconciliation of the three grains, daily",
+    "description": "Fleet totals according to the national, facility and generator routes, the largest gap between them, and a status.",
+    "sensitivity": "DETAIL",
+    "grain": "one row per calendar day",
+    "orderBy": ["period"],
+    "periodColumn": "period",
+    "facilityColumn": null,
+    "columns": {
+      "period": "Calendar day.",
+      "status": "match, mismatch or incomplete.",
+      "has_national": "The national route has a row for the day.",
+      "has_facility": "The facility route has rows for the day.",
+      "has_generator": "The generator route has rows for the day.",
+      "national_capacity_mw": "Capacity per the national route.",
+      "facility_capacity_mw": "Sum of the facility route.",
+      "generator_capacity_mw": "Sum of the generator route.",
+      "national_outage_mw": "Outage per the national route.",
+      "facility_outage_mw": "Sum of the facility route.",
+      "generator_outage_mw": "Sum of the generator route.",
+      "max_capacity_gap_mw": "Largest absolute capacity difference between any two grains.",
+      "max_outage_gap_mw": "Largest absolute outage difference between any two grains.",
+      "facility_rows": "Rows in the facility route.",
+      "facilities_in_generator_route": "Distinct facilities in the generator route.",
+      "generator_rows": "Rows in the generator route."
+    }
+  },
+  {
+    "name": "dq_issues",
+    "title": "Data-quality findings",
+    "description": "One row per finding of the automated checks that run on every model build.",
+    "sensitivity": "DETAIL",
+    "grain": "one row per finding",
+    "orderBy": ["period", "check_id", "facility_id", "generator_id"],
+    "periodColumn": "period",
+    "facilityColumn": "facility_id",
+    "columns": {
+      "check_id": "Which check fired.",
+      "severity": "error, warning or info.",
+      "period": "First day the finding applies to.",
+      "period_end": "Last day the finding applies to.",
+      "facility_id": "Plant concerned, if any.",
+      "generator_id": "Unit concerned, if any.",
+      "detail": "What was found."
+    }
+  }
+]
