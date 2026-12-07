@@ -16,10 +16,24 @@ Working log. Daniel: review and complete before submitting.
    client was logging that object as raw JSON. Caught by running the CLI against the real API
    instead of only the stub; fixed in commit "Read EIA's real error shape".
 
+2. **Trusting `response.total`.** The first client paginated "until `total` rows are read" and
+   treated anything else as an error. The first real facility response (2024-03-01) had 54 rows
+   and `total` = 93, the generator count: every facility extract would have failed. The tests
+   passed because the fixtures were written from the same wrong assumption. Caught by recording
+   one real day per route before running the full load. Fixed in "Stop trusting response.total".
+3. **Holding the whole extract in memory.** The first version collected every raw JSON row of a
+   route before validating. That was sized for the synthetic fixtures, not for 718k rows. Caught
+   when the first real request showed the totals. Fixed in "Stream pages instead of holding...".
+4. **Sequential extraction.** A full load would have taken 15+ minutes. Measuring one request
+   (about 4 s) and six concurrent ones (also about 4 s) showed the time was all waiting.
+
 ## Verification beyond "it ran"
 
-- 51 automated tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
-  truncated body), validation rules, merge idempotency (byte-identical file after a second
-  load), failure leaving the stored file untouched, end-to-end runs.
-- CLI run against the live EIA API with an invalid key to confirm the real 403 path.
-- Not yet verified: a successful run against real data (no API key yet).
+- 60 automated tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
+  truncated body, wrong totals), validation rules, merge idempotency, failures leaving stored
+  data untouched, windowed end-to-end runs, recorded real responses.
+- Full load against the live API: 7,280 / 440,154 / 718,172 rows, zero rejected.
+- Re-ran the connector on the loaded data and compared checksums: files byte-identical,
+  0 inserted, 0 updated.
+- Checked that the API key appears in no log and no run record (grep).
+- Not yet verified: running on Windows (developed in a Linux VM).

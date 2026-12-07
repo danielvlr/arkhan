@@ -6,7 +6,7 @@ Built part by part. Status:
 
 | Part | Status |
 |---|---|
-| 1. Data connector | done |
+| 1. Data connector | done, loaded with real data |
 | 2. Data model & verification | not started |
 | 3. Backend service | not started |
 | 4. Web application | not started |
@@ -49,20 +49,34 @@ Columns: `period DATE`, `facility_id`, `facility_name`, `generator_id` (where th
 `capacity_mw`, `outage_mw`, `percent_outage` (all `DOUBLE`), plus `_ingested_at` and `_run_id`
 of the run that first stored the row's current values.
 
+A full first load is about 240 requests and takes roughly two minutes with the default
+parallelism. `--from YYYY-MM-DD` / `--to YYYY-MM-DD` restrict the range.
+
+Loaded on 2026-12-07 (2007-01-01 to 2026-12-07): national 7,280 rows, facility 440,154,
+generator 718,172.
+
 ### How it works
 
+- **Metadata first**: the route's metadata endpoint gives the available period range and is
+  checked for the columns and facets the connector depends on. If one is gone, the route fails
+  before any data is read.
+- **Windows**: history is split into calendar-year windows, fetched in parallel
+  (`EIA_PARALLELISM`, default 4) and merged one at a time, in order.
 - **Pagination**: pages of up to 5000 rows (the EIA maximum), sorted by the full natural key so
-  offset paging is stable, until `response.total` is reached.
+  offset paging is stable. A read ends at the first short page. `response.total` is recorded but
+  **not trusted**: on the facility route it reports the generator row count (2024-03-01: 54 rows
+  delivered, `total` = 93). When the two disagree, one extra request confirms the end is real.
 - **Incremental**: start date = latest stored `period` minus `EIA_LOOKBACK_DAYS` (default 30).
   The watermark is read from the Parquet file itself, so it cannot drift from the data.
 - **Re-run safe**: the merge is an upsert on the natural key and the file is replaced with an
-  atomic rename. Running twice with the same source leaves the file byte-identical.
+  atomic rename. Re-running against an unchanged source leaves the files byte-identical
+  (checked on the real data with checksums).
 - **Validation**: a row needs its key fields (`period`, plus `facility` / `generator` on those
   grains) and `capacity` and `outage` as non-negative numbers in megawatts. `percentOutage` is
   optional because it is derivable. `outage > capacity` is counted but **kept**: hiding it would
   hide a property of the source.
-- **Rate limits**: sequential requests with a minimum interval (`EIA_MIN_REQUEST_INTERVAL_MS`),
-  exponential backoff with jitter, and `Retry-After` honoured on 429.
+- **Rate limits**: a client-wide gate spaces requests at least `EIA_MIN_REQUEST_INTERVAL_MS`
+  apart across all threads; exponential backoff with jitter; `Retry-After` honoured on 429.
 
 ### Behaviour on failure
 
@@ -70,11 +84,12 @@ of the run that first stored the row's current values.
 |---|---|---|
 | `EIA_API_KEY` missing | Nothing is requested. Exit code 3. | untouched |
 | Key rejected (401/403) | Run aborts on the first request; remaining routes are marked skipped. Not retried. Exit code 1. | untouched |
-| Network error, timeout, 429, 5xx, truncated body | Retried up to `EIA_MAX_ATTEMPTS` (default 5) with backoff. If it still fails, that route fails; other routes continue. Exit code 2 (partial) or 1 (all failed). | failed route untouched |
-| Other 4xx (we sent a bad request) | Route fails immediately, not retried. | failed route untouched |
-| Fewer rows than `total`, or `total` changes while paging | Route fails: a short read is never stored as if it were complete. | failed route untouched |
+| Network error, timeout, 429, 5xx, truncated body | Retried up to `EIA_MAX_ATTEMPTS` (default 5) with backoff. If it still fails, that route fails at that window; other routes continue. Exit code 2 (partial) or 1 (all failed). | windows merged before the failure are kept |
+| Other 4xx (we sent a bad request) | Route fails immediately, not retried. | earlier windows kept |
+| A short page that is not the last one, or `total` changing while paging | Window fails: a short read is never stored as if it were complete. | earlier windows kept |
+| Metadata no longer lists a column or facet we need | Route fails before reading data. | untouched |
 | Some rows invalid, at most `EIA_MAX_REJECT_RATIO` (default 1%) | Invalid rows go to `data/rejected/`, valid rows are loaded, counts are reported. | updated |
-| More than `EIA_MAX_REJECT_RATIO` invalid | Route fails and stores nothing. | failed route untouched |
+| More than `EIA_MAX_REJECT_RATIO` of a window invalid | That window is not stored and the route fails. | earlier windows kept |
 | Same key twice in one extract | Last occurrence wins; counted as `duplicateKeys`. | updated |
 | Crash while writing | The new file is written beside the old one and renamed over it only when complete. | previous file intact |
 | Two runs at once | The second exits with code 4 (file lock on `data/_meta/run.lock`). | untouched |
@@ -84,9 +99,9 @@ line, exception and run record.
 
 ### Known limitations (Part 1)
 
-- Test fixtures for successful responses are synthetic, written from the EIA documentation
-  before an API key was available. Only the invalid-key response is recorded from the live API.
-  The connector has not yet run against real data.
+- A route that fails midway is left covering fewer years than the others until the next run.
+  The run record says so (`PARTIAL`, with the failing window), but nothing rolls it back.
 - Rows deleted upstream are not deleted locally.
-- Requests are sequential, not parallel.
-- No schema-evolution handling: unknown fields are ignored, missing required ones reject the row.
+- Pagination tests use small synthetic pages; one real day per route and the three metadata
+  responses are recorded from the live API (`backend/src/test/resources/eia/recorded/`).
+- Only the three known data columns are read. A new EIA column is ignored, not picked up.
