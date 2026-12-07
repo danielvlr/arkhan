@@ -1,6 +1,9 @@
 package io.outageexplorer.tools;
 
+import io.outageexplorer.connector.ConnectorConfig;
+import io.outageexplorer.connector.DotEnv;
 import io.outageexplorer.connector.ParquetStore;
+import io.outageexplorer.model.ModelBuilder;
 import io.outageexplorer.connector.Route;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,7 +20,7 @@ import java.util.List;
  * can be reproduced: {@code SqlCli <file.sql | "SELECT ...">}.
  *
  * <p>The raw routes are exposed as views {@code raw_national}, {@code raw_facility} and
- * {@code raw_generator}. A file may hold several statements separated by lines containing only
+ * {@code raw_generator}, and the model datasets (once built) under their own names. A file may hold several statements separated by lines containing only
  * {@code ;}. Lines starting with {@code --} are printed as headings.
  */
 public final class SqlCli {
@@ -29,13 +32,20 @@ public final class SqlCli {
             System.err.println("usage: SqlCli <file.sql | \"SELECT ...\">");
             System.exit(3);
         }
-        Path dataDir = Path.of(System.getenv().getOrDefault("OUTAGE_DATA_DIR", "../data"));
+        Path dataDir = ConnectorConfig.dataDir(DotEnv.load(Path.of(""), System.getenv()));
         String input = Files.isRegularFile(Path.of(args[0])) ? Files.readString(Path.of(args[0]))
                 : String.join(" ", args);
         ParquetStore store = new ParquetStore(dataDir);
         try (Connection db = DriverManager.getConnection("jdbc:duckdb:"); Statement st = db.createStatement()) {
             for (Route route : Route.values()) {
                 st.execute("CREATE VIEW raw_" + route.datasetName() + " AS SELECT * FROM " + store.scanSql(route));
+            }
+            for (String dataset : ModelBuilder.DATASETS) {
+                Path file = dataDir.resolve("model").resolve(dataset + ".parquet");
+                if (Files.isRegularFile(file)) {
+                    st.execute("CREATE VIEW " + dataset + " AS SELECT * FROM read_parquet('"
+                            + file.toAbsolutePath().toString().replace('\\', '/').replace("'", "''") + "')");
+                }
             }
             for (String statement : input.split("(?m)^\\s*;\\s*$")) {
                 if (statement.isBlank()) {

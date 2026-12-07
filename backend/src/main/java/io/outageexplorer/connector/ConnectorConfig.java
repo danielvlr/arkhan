@@ -1,6 +1,7 @@
 package io.outageexplorer.connector;
 
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
@@ -48,7 +49,7 @@ public record ConnectorConfig(
             return new ConnectorConfig(
                     env.get("EIA_API_KEY"),
                     URI.create(env.getOrDefault("EIA_BASE_URL", DEFAULT_BASE_URL)),
-                    Path.of(env.getOrDefault("OUTAGE_DATA_DIR", "./data")),
+                    dataDir(env),
                     Integer.parseInt(env.getOrDefault("EIA_PAGE_SIZE", "5000")),
                     Integer.parseInt(env.getOrDefault("EIA_MAX_ATTEMPTS", "5")),
                     Duration.ofMillis(Long.parseLong(env.getOrDefault("EIA_BASE_BACKOFF_MS", "1000"))),
@@ -60,6 +61,18 @@ public record ConnectorConfig(
         } catch (NumberFormatException e) {
             throw new ConfigException("Invalid numeric setting: " + e.getMessage());
         }
+    }
+
+    /**
+     * Where data lives: OUTAGE_DATA_DIR if set, otherwise {@code data/} at the repository root,
+     * whether the process was started from the root or from {@code backend/}.
+     */
+    public static Path dataDir(Map<String, String> env) {
+        String configured = env.get("OUTAGE_DATA_DIR");
+        if (configured != null && !configured.isBlank()) {
+            return Path.of(configured);
+        }
+        return Files.exists(Path.of("pom.xml")) ? Path.of("..", "data") : Path.of("data");
     }
 
     /** Never print the key: records generate a toString that would. */

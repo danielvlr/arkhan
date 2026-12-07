@@ -1,6 +1,7 @@
 package io.outageexplorer.connector;
 
 import io.outageexplorer.connector.RunReport.RouteReport;
+import io.outageexplorer.model.ModelBuilder;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
@@ -8,7 +9,8 @@ import java.util.Arrays;
 
 /**
  * Command-line entry point: {@code ConnectorCli [--full] [--from YYYY-MM-DD] [--to YYYY-MM-DD]}.
- * Exit codes: 0 success, 1 failed, 2 partial, 3 configuration error, 4 already running.
+ * Exit codes: 0 success, 1 failed, 2 partial, 3 configuration error, 4 already running,
+ * 5 data loaded but the model rebuild failed.
  */
 public final class ConnectorCli {
 
@@ -27,10 +29,12 @@ public final class ConnectorCli {
         Connector.Mode mode = Arrays.asList(args).contains("--full") ? Connector.Mode.FULL
                 : Connector.Mode.INCREMENTAL;
         RunReport report;
+        Path dataDir;
         try {
             LocalDate from = dateArg(args, "--from");
             LocalDate to = dateArg(args, "--to");
             ConnectorConfig config = ConnectorConfig.fromEnv(DotEnv.load(Path.of(""), System.getenv()));
+            dataDir = config.dataDir();
             report = new Connector(config).run(mode, from, to);
         } catch (DateTimeParseException e) {
             System.err.println("Configuration error: --from / --to must be YYYY-MM-DD");
@@ -50,6 +54,16 @@ public final class ConnectorCli {
                         r.watermark());
             } else {
                 System.out.printf("  %-9s FAILED  %s%n", r.dataset(), r.error());
+            }
+        }
+        if (report.status() != RunReport.Status.FAILED) {
+            // Raw data changed (or may have): rebuild the derived model so the two never drift apart.
+            try {
+                ModelBuilder.ModelReport model = new ModelBuilder(dataDir).build();
+                System.out.println("  model     rebuilt, data-quality findings: " + model.issuesByCheck());
+            } catch (ModelBuilder.ModelException e) {
+                System.err.println("  model     FAILED  " + e.getMessage());
+                return 5;
             }
         }
         return switch (report.status()) {
