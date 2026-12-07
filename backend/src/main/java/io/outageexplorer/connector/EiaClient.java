@@ -212,7 +212,13 @@ public class EiaClient {
             JsonNode root = JSON.readTree(body);
             JsonNode error = root.get("error");
             if (error != null) {
-                return error.isTextual() ? error.asText() : error.toString();
+                if (error.isTextual()) {
+                    return error.asText();
+                }
+                // Real shape: {"error":{"code":"API_KEY_INVALID","message":"..."}}
+                return error.has("message")
+                        ? error.path("code").asText("") + " " + error.get("message").asText()
+                        : error.toString();
             }
         } catch (Exception ignored) {
             // fall through to the raw body

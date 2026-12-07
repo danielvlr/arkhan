@@ -63,11 +63,12 @@ class EiaClientTest {
 
     @Test
     void badCredentialsFailImmediatelyWithoutRetry() {
-        stub.enqueue(Reply.status(403, fixture("error_403.json")));
+        stub.enqueue(Reply.status(403, fixture("error_403_invalid_key.json")));
 
         assertThatThrownBy(() -> client.fetchAll(Route.NATIONAL, null))
                 .isInstanceOf(EiaException.Auth.class)
                 .hasMessageContaining("403")
+                .hasMessageContaining("API_KEY_INVALID An invalid api_key was supplied")
                 .hasMessageNotContaining("test-key-123");
         assertThat(stub.requests()).hasSize(1);
         assertThat(sleeps).isEmpty();
