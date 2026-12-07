@@ -147,7 +147,7 @@ class ConnectorTest {
     @Test
     void runningTwiceDoesNotDuplicateOrRewrite() throws Exception {
         connector(0.01).run(Connector.Mode.FULL);
-        byte[] before = Files.readAllBytes(store.fileFor(Route.GENERATOR));
+        byte[] before = Files.readAllBytes(store.partitionFile(Route.GENERATOR, 2024));
 
         RunReport second = connector(0.01).run(Connector.Mode.FULL);
 
@@ -155,7 +155,7 @@ class ConnectorTest {
         assertThat(route(second, Route.GENERATOR).inserted()).isZero();
         assertThat(route(second, Route.GENERATOR).updated()).isZero();
         assertThat(store.count(Route.GENERATOR)).isEqualTo(9);
-        assertThat(Files.readAllBytes(store.fileFor(Route.GENERATOR))).isEqualTo(before);
+        assertThat(Files.readAllBytes(store.partitionFile(Route.GENERATOR, 2024))).isEqualTo(before);
         assertThat(Files.readString(dataDir.resolve("_meta/runs.jsonl")).lines()).hasSize(2);
     }
 
@@ -210,7 +210,7 @@ class ConnectorTest {
     @Test
     void oneRouteFailingLeavesItsDataUntouchedAndReportsPartial() throws Exception {
         connector(0.01).run(Connector.Mode.FULL);
-        byte[] facilityBefore = Files.readAllBytes(store.fileFor(Route.FACILITY));
+        byte[] facilityBefore = Files.readAllBytes(store.partitionFile(Route.FACILITY, 2024));
         forcedStatus.put(Route.FACILITY, 503);
         source.get(Route.GENERATOR).add(row("2024-01-04", "46", "1", "1100", "0"));
 
@@ -221,7 +221,7 @@ class ConnectorTest {
         assertThat(facility.ok()).isFalse();
         assertThat(facility.error()).contains("after 2 attempts").doesNotContain("test-key-123");
         assertThat(facility.rowsAfter()).isEqualTo(6);
-        assertThat(Files.readAllBytes(store.fileFor(Route.FACILITY))).isEqualTo(facilityBefore);
+        assertThat(Files.readAllBytes(store.partitionFile(Route.FACILITY, 2024))).isEqualTo(facilityBefore);
         assertThat(route(report, Route.GENERATOR).inserted()).isEqualTo(1);
     }
 

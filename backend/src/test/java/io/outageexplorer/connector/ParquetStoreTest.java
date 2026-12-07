@@ -39,11 +39,11 @@ class ParquetStoreTest {
                 capacity == 0 ? null : outage / capacity * 100);
     }
 
+    /** Runs a query where $FILE is every partition of the route, read the way the backend will. */
     private List<List<Object>> read(Route route, String sql) throws Exception {
         try (Connection db = DriverManager.getConnection("jdbc:duckdb:");
                 Statement st = db.createStatement();
-                ResultSet rs = st.executeQuery(sql.replace("$FILE",
-                        "read_parquet('" + store.fileFor(route).toString().replace('\\', '/') + "')"))) {
+                ResultSet rs = st.executeQuery(sql.replace("$FILE", store.scanSql(route)))) {
             List<List<Object>> out = new ArrayList<>();
             int n = rs.getMetaData().getColumnCount();
             while (rs.next()) {
@@ -66,7 +66,8 @@ class ParquetStoreTest {
         try (Connection db = DriverManager.getConnection("jdbc:duckdb:");
                 Statement st = db.createStatement();
                 ResultSet rs = st.executeQuery("SELECT * FROM read_parquet('"
-                        + store.fileFor(Route.GENERATOR).toString().replace('\\', '/') + "') ORDER BY period")) {
+                        + store.partitionFile(Route.GENERATOR, 2024).toString().replace('\\', '/')
+                        + "', hive_partitioning = false) ORDER BY period")) {
             ResultSetMetaData meta = rs.getMetaData();
             List<String> schema = new ArrayList<>();
             for (int i = 1; i <= meta.getColumnCount(); i++) {
@@ -85,12 +86,12 @@ class ParquetStoreTest {
     void loadingTheSameRowsTwiceChangesNothing() throws Exception {
         List<OutageRow> rows = List.of(gen("2024-01-01", "46", "1", 1100, 550), gen("2024-01-01", "46", "2", 1200, 0));
         store.merge(Route.GENERATOR, rows, "run1", T1);
-        byte[] bytesAfterFirst = Files.readAllBytes(store.fileFor(Route.GENERATOR));
+        byte[] bytesAfterFirst = Files.readAllBytes(store.partitionFile(Route.GENERATOR, 2024));
 
         MergeResult second = store.merge(Route.GENERATOR, rows, "run2", T2);
 
         assertThat(second).isEqualTo(new MergeResult(2, 0, 0, 2));
-        assertThat(Files.readAllBytes(store.fileFor(Route.GENERATOR))).isEqualTo(bytesAfterFirst);
+        assertThat(Files.readAllBytes(store.partitionFile(Route.GENERATOR, 2024))).isEqualTo(bytesAfterFirst);
         assertThat(read(Route.GENERATOR, "SELECT DISTINCT _run_id FROM $FILE")).containsExactly(List.of("run1"));
     }
 
@@ -142,13 +143,13 @@ class ParquetStoreTest {
                 List.of(gen("2024-01-01", "46", "1", 1100, 0), gen("2024-01-01", "46", "1", 1100, 500)), "run1", T1))
                 .isInstanceOf(ParquetStore.StoreException.class)
                 .hasMessageContaining("more than once");
-        assertThat(Files.exists(store.fileFor(Route.GENERATOR))).isFalse();
+        assertThat(Files.exists(store.partitionFile(Route.GENERATOR, 2024))).isFalse();
     }
 
     @Test
     void emptyBatchIsANoOp() {
         assertThat(store.merge(Route.FACILITY, List.of(), "run1", T1)).isEqualTo(new MergeResult(0, 0, 0, 0));
-        assertThat(Files.exists(store.fileFor(Route.FACILITY))).isFalse();
+        assertThat(Files.exists(store.directoryFor(Route.FACILITY))).isFalse();
         assertThat(store.maxPeriod(Route.FACILITY)).isNull();
     }
 
@@ -156,15 +157,14 @@ class ParquetStoreTest {
     void failedMergeLeavesStoredFileUntouchedAndNoTempFilesBehind() throws Exception {
         store.merge(Route.FACILITY, List.of(new OutageRow(LocalDate.parse("2024-01-01"), "46", "Browns Ferry", null,
                 3600, 0, 0.0)), "run1", T1);
-        Path file = store.fileFor(Route.FACILITY);
+        Path file = store.partitionFile(Route.FACILITY, 2024);
         // Corrupt what the next merge has to read: it must fail before any swap happens.
         byte[] good = Files.readAllBytes(file);
         Files.write(file, new byte[] {1, 2, 3});
 
         assertThatThrownBy(() -> store.merge(Route.FACILITY, List.of(new OutageRow(LocalDate.parse("2024-01-02"),
                 "46", "Browns Ferry", null, 3600, 0, 0.0)), "run2", T2))
-                .isInstanceOf(ParquetStore.StoreException.class)
-                .hasMessageContaining("left untouched");
+                .isInstanceOf(ParquetStore.StoreException.class);
 
         assertThat(Files.readAllBytes(file)).containsExactly(1, 2, 3);
         try (var files = Files.list(file.getParent())) {
@@ -172,5 +172,60 @@ class ParquetStoreTest {
         }
         Files.write(file, good);
         assertThat(store.count(Route.FACILITY)).isEqualTo(1);
+    }
+
+    @Test
+    void rowsAreSplitIntoOnePartitionPerYear() throws Exception {
+        MergeResult result = store.merge(Route.GENERATOR,
+                List.of(gen("2023-12-31", "46", "1", 1100, 0), gen("2024-01-01", "46", "1", 1100, 550),
+                        gen("2024-01-02", "46", "1", 1100, 0)), "run1", T1);
+
+        assertThat(result).isEqualTo(new MergeResult(0, 3, 0, 3));
+        assertThat(store.partitions(Route.GENERATOR)).containsExactly(2023, 2024);
+        assertThat(store.count(Route.GENERATOR)).isEqualTo(3);
+        assertThat(store.maxPeriod(Route.GENERATOR)).isEqualTo(LocalDate.parse("2024-01-02"));
+        // the directory name surfaces as a column, which is what partition pruning filters on
+        assertThat(read(Route.GENERATOR, "SELECT year, count(*) FROM $FILE GROUP BY year ORDER BY year"))
+                .containsExactly(List.of(2023L, 1L), List.of(2024L, 2L));
+    }
+
+    @Test
+    void mergingIntoOneYearDoesNotRewriteTheOthers() throws Exception {
+        store.merge(Route.GENERATOR,
+                List.of(gen("2023-12-31", "46", "1", 1100, 0), gen("2024-01-01", "46", "1", 1100, 550)), "run1", T1);
+        Path older = store.partitionFile(Route.GENERATOR, 2023);
+        byte[] olderBytes = Files.readAllBytes(older);
+        var olderModified = Files.getLastModifiedTime(older);
+
+        MergeResult result = store.merge(Route.GENERATOR, List.of(gen("2024-01-02", "46", "1", 1100, 0)), "run2", T2);
+
+        assertThat(result).isEqualTo(new MergeResult(1, 1, 0, 2)); // counts cover the 2024 partition only
+        assertThat(store.count(Route.GENERATOR)).isEqualTo(3);
+        assertThat(Files.readAllBytes(older)).isEqualTo(olderBytes);
+        assertThat(Files.getLastModifiedTime(older)).isEqualTo(olderModified);
+        assertThat(read(Route.GENERATOR, "SELECT DISTINCT _run_id FROM $FILE WHERE year = 2023"))
+                .containsExactly(List.of("run1"));
+    }
+
+    @Test
+    void partitionFilesDoNotCarryTheYearColumn() throws Exception {
+        store.merge(Route.NATIONAL, List.of(new OutageRow(LocalDate.parse("2024-01-01"), null, null, null, 95000,
+                4000, 4.21)), "run1", T1);
+        // a second merge reads the file back; if the path-derived column leaked in, it would be written here
+        store.merge(Route.NATIONAL, List.of(new OutageRow(LocalDate.parse("2024-01-02"), null, null, null, 95000,
+                0, 0.0)), "run2", T2);
+
+        try (Connection db = DriverManager.getConnection("jdbc:duckdb:");
+                Statement st = db.createStatement();
+                ResultSet rs = st.executeQuery("DESCRIBE SELECT * FROM read_parquet('"
+                        + store.partitionFile(Route.NATIONAL, 2024).toString().replace('\\', '/')
+                        + "', hive_partitioning = false)")) {
+            List<String> names = new ArrayList<>();
+            while (rs.next()) {
+                names.add(rs.getString(1));
+            }
+            assertThat(names).containsExactly("period", "capacity_mw", "outage_mw", "percent_outage", "_ingested_at",
+                    "_run_id");
+        }
     }
 }

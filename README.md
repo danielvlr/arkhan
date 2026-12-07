@@ -34,16 +34,19 @@ cd backend
 ./mvnw -q compile exec:java -Dexec.args=--full   # re-read the whole history
 ```
 
-Extracts the three nuclear-outage routes and stores one Parquet file per route:
+Extracts the three nuclear-outage routes and stores each as Parquet partitioned by year:
 
 ```
 data/
-  raw/national/data.parquet     key: period
-  raw/facility/data.parquet     key: period, facility_id
-  raw/generator/data.parquet    key: period, facility_id, generator_id
-  rejected/<route>/<runId>.jsonl   rows that failed validation, with the reason
-  _meta/runs.jsonl                 one line per run: status, counts, watermark, quality summary
+  raw/national/year=YYYY/data.parquet     key: period
+  raw/facility/year=YYYY/data.parquet     key: period, facility_id
+  raw/generator/year=YYYY/data.parquet    key: period, facility_id, generator_id
+  rejected/<route>/<runId>_<windowStart>.jsonl   rows that failed validation, with the reason
+  _meta/runs.jsonl                               one line per run: status, counts, watermark, quality summary
 ```
+
+Read a route with `read_parquet('data/raw/generator/year=*/data.parquet', hive_partitioning = true)`;
+the directory name becomes a `year` column.
 
 Columns: `period DATE`, `facility_id`, `facility_name`, `generator_id` (where the grain has them),
 `capacity_mw`, `outage_mw`, `percent_outage` (all `DOUBLE`), plus `_ingested_at` and `_run_id`
@@ -62,6 +65,10 @@ generator 718,172.
   before any data is read.
 - **Windows**: history is split into calendar-year windows, fetched in parallel
   (`EIA_PARALLELISM`, default 4) and merged one at a time, in order.
+- **Partitioning by year**: a merge rewrites the file it touches. The daily refresh brings only
+  the last few weeks, so it rewrites one year (two in January) instead of the whole history,
+  and a query filtered by date can skip the other years. Monthly partitions were rejected:
+  about 240 files of a few KB per route, more files to open than data to read.
 - **Pagination**: pages of up to 5000 rows (the EIA maximum), sorted by the full natural key so
   offset paging is stable. A read ends at the first short page. `response.total` is recorded but
   **not trusted**: on the facility route it reports the generator row count (2024-03-01: 54 rows
@@ -69,7 +76,7 @@ generator 718,172.
 - **Incremental**: start date = latest stored `period` minus `EIA_LOOKBACK_DAYS` (default 30).
   The watermark is read from the Parquet file itself, so it cannot drift from the data.
 - **Re-run safe**: the merge is an upsert on the natural key and the file is replaced with an
-  atomic rename. Re-running against an unchanged source leaves the files byte-identical
+  atomic rename, per partition. Re-running against an unchanged source leaves the files byte-identical
   (checked on the real data with checksums).
 - **Validation**: a row needs its key fields (`period`, plus `facility` / `generator` on those
   grains) and `capacity` and `outage` as non-negative numbers in megawatts. `percentOutage` is

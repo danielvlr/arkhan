@@ -27,13 +27,21 @@ Working log. Daniel: review and complete before submitting.
 4. **Sequential extraction.** A full load would have taken 15+ minutes. Measuring one request
    (about 4 s) and six concurrent ones (also about 4 s) showed the time was all waiting.
 
+5. **A path-derived column leaking into the files.** With year partitions, DuckDB adds a `year`
+   column from the directory name when it reads a file. The merge reads the stored file back,
+   so that column would have been written into the Parquet on the second merge. Caught while
+   writing the partitioning change, before it ran; the merge reads with
+   `hive_partitioning = false` and a test checks the file schema after two merges.
+
 ## Verification beyond "it ran"
 
-- 60 automated tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
+- 63 automated tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
   truncated body, wrong totals), validation rules, merge idempotency, failures leaving stored
   data untouched, windowed end-to-end runs, recorded real responses.
 - Full load against the live API: 7,280 / 440,154 / 718,172 rows, zero rejected.
 - Re-ran the connector on the loaded data and compared checksums: files byte-identical,
   0 inserted, 0 updated.
+- Measured a merge on the session's mounted Windows folder (about 3 s) against local disk
+  (about 0.4 s) before optimising anything: the cost was the mount, not the merge.
 - Checked that the API key appears in no log and no run record (grep).
 - Not yet verified: running on Windows (developed in a Linux VM).

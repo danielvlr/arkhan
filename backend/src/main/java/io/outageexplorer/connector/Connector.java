@@ -297,7 +297,7 @@ public class Connector {
         tally.windowsStored++;
         log.info("{}: {}..{} fetched={} valid={} rejected={} duplicateKeys={} inserted={} updated={} stored={}",
                 route.datasetName(), start, end, fetched.rows(), rows.size(), rejected.size(), duplicateKeys,
-                merge.inserted(), merge.updated(), merge.rowsAfter());
+                merge.inserted(), merge.updated(), tally.rowsBefore + tally.inserted);
     }
 
     /** Running totals for one route across its windows. */
