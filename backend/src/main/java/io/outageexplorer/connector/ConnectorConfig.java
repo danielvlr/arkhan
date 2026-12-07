@@ -18,7 +18,8 @@ public record ConnectorConfig(
         Duration minRequestInterval,
         Duration requestTimeout,
         int lookbackDays,
-        double maxRejectRatio) {
+        double maxRejectRatio,
+        int parallelism) {
 
     public static final String DEFAULT_BASE_URL = "https://api.eia.gov/v2";
     /** EIA caps JSON responses at 5000 rows. */
@@ -33,6 +34,9 @@ public record ConnectorConfig(
         }
         if (maxAttempts < 1) {
             throw new ConfigException("EIA_MAX_ATTEMPTS must be at least 1");
+        }
+        if (parallelism < 1 || parallelism > 8) {
+            throw new ConfigException("EIA_PARALLELISM must be between 1 and 8");
         }
         if (maxRejectRatio < 0 || maxRejectRatio > 1) {
             throw new ConfigException("EIA_MAX_REJECT_RATIO must be between 0 and 1");
@@ -51,7 +55,8 @@ public record ConnectorConfig(
                     Duration.ofMillis(Long.parseLong(env.getOrDefault("EIA_MIN_REQUEST_INTERVAL_MS", "250"))),
                     Duration.ofSeconds(Long.parseLong(env.getOrDefault("EIA_REQUEST_TIMEOUT_S", "60"))),
                     Integer.parseInt(env.getOrDefault("EIA_LOOKBACK_DAYS", "30")),
-                    Double.parseDouble(env.getOrDefault("EIA_MAX_REJECT_RATIO", "0.01")));
+                    Double.parseDouble(env.getOrDefault("EIA_MAX_REJECT_RATIO", "0.01")),
+                    Integer.parseInt(env.getOrDefault("EIA_PARALLELISM", "4")));
         } catch (NumberFormatException e) {
             throw new ConfigException("Invalid numeric setting: " + e.getMessage());
         }

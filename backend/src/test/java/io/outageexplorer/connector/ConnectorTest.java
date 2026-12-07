@@ -116,7 +116,7 @@ class ConnectorTest {
 
     private Connector connector(double maxRejectRatio) {
         ConnectorConfig config = new ConnectorConfig("test-key-123", stub.baseUrl(), dataDir, 2, 2,
-                Duration.ofMillis(1), Duration.ZERO, Duration.ofSeconds(5), 1, maxRejectRatio);
+                Duration.ofMillis(1), Duration.ZERO, Duration.ofSeconds(5), 1, maxRejectRatio, 3);
         return new Connector(config, new EiaClient(config, d -> { }), store,
                 Clock.fixed(Instant.parse("2024-01-04T06:00:00Z"), ZoneOffset.UTC));
     }

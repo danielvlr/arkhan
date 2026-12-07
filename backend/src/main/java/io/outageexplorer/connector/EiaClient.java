@@ -39,6 +39,8 @@ public class EiaClient {
     private final ConnectorConfig config;
     private final HttpClient http;
     private final Sleeper sleeper;
+    private final Object gate = new Object();
+    private long nextSlotNanos;
 
     public EiaClient(ConnectorConfig config) {
         this(config, d -> Thread.sleep(d.toMillis()));
@@ -93,7 +95,6 @@ public class EiaClient {
                     total);
             if (size < config.pageSize()) {
                 if (fetched != total && size > 0) {
-                    pause(config.minRequestInterval());
                     Page probe = fetchPage(route, start, end, offset + size);
                     if (!probe.rows().isEmpty()) {
                         throw new EiaException.Inconsistent(route.datasetName() + ": page at offset " + offset
@@ -104,7 +105,6 @@ public class EiaClient {
                 break;
             }
             offset += size;
-            pause(config.minRequestInterval());
         }
         if (fetched != total) {
             log.warn("{}: API reported total={} but delivered {} rows for {}..{}", route.datasetName(), total,
@@ -155,6 +155,7 @@ public class EiaClient {
         Exception lastFailure = null;
         for (int attempt = 1; attempt <= config.maxAttempts(); attempt++) {
             Duration retryAfter = null;
+            awaitTurn();
             try {
                 HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
                 int status = response.statusCode();
@@ -277,6 +278,25 @@ public class EiaClient {
                 return null; // HTTP-date form: fall back to exponential backoff
             }
         }).orElse(null);
+    }
+
+    /**
+     * Client-wide rate gate: requests from all threads are spaced at least minRequestInterval
+     * apart, so running windows in parallel cannot multiply the request rate.
+     */
+    private void awaitTurn() {
+        long intervalNanos = config.minRequestInterval().toNanos();
+        if (intervalNanos <= 0) {
+            return;
+        }
+        long waitNanos;
+        synchronized (gate) {
+            long now = System.nanoTime();
+            long slot = Math.max(now, nextSlotNanos);
+            nextSlotNanos = slot + intervalNanos;
+            waitNanos = slot - now;
+        }
+        pause(Duration.ofNanos(waitNanos));
     }
 
     private void pause(Duration duration) {

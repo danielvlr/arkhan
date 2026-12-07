@@ -27,6 +27,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -177,24 +181,52 @@ public class Connector {
         log.info("{}: extracting {}..{} (available {}..{})", route.datasetName(), start, end,
                 metadata.startPeriod(), metadata.endPeriod());
 
+        List<LocalDate[]> windows = new ArrayList<>();
         for (LocalDate windowStart = start; !windowStart.isAfter(end);
                 windowStart = LocalDate.of(windowStart.getYear() + 1, 1, 1)) {
             LocalDate yearEnd = LocalDate.of(windowStart.getYear(), 12, 31);
-            LocalDate windowEnd = yearEnd.isAfter(end) ? end : yearEnd;
-            try {
-                loadWindow(route, windowStart, windowEnd, runId, ingestedAt, tally);
-            } catch (EiaException.Auth e) {
-                throw e;
-            } catch (RuntimeException e) {
-                throw new WindowFailedException("window " + windowStart + ".." + windowEnd + ": " + e.getMessage()
-                        + (tally.windowsStored > 0 ? " (" + tally.windowsStored + " earlier windows were stored)"
-                                : ""), e);
+            windows.add(new LocalDate[] {windowStart, yearEnd.isAfter(end) ? end : yearEnd});
+        }
+        if (windows.isEmpty()) {
+            return;
+        }
+
+        // Windows are fetched in parallel (the network is the slow part) but merged one at a time,
+        // in order, on this thread: the Parquet file has a single writer and "earlier windows were
+        // stored" stays true when a later one fails.
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(config.parallelism(), windows.size()));
+        try {
+            List<Future<WindowExtract>> futures = new ArrayList<>();
+            for (LocalDate[] window : windows) {
+                futures.add(pool.submit(() -> extractWindow(route, window[0], window[1])));
             }
+            for (int i = 0; i < windows.size(); i++) {
+                LocalDate[] window = windows.get(i);
+                try {
+                    storeWindow(route, futures.get(i).get(), runId, ingestedAt, tally);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new WindowFailedException("interrupted", e);
+                } catch (ExecutionException | RuntimeException e) {
+                    Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+                    if (cause instanceof EiaException.Auth auth) {
+                        throw auth;
+                    }
+                    throw new WindowFailedException("window " + window[0] + ".." + window[1] + ": "
+                            + cause.getMessage() + (tally.windowsStored > 0
+                                    ? " (" + tally.windowsStored + " earlier windows were stored)" : ""), cause);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
         }
     }
 
-    private void loadWindow(Route route, LocalDate start, LocalDate end, String runId, Instant ingestedAt,
-            RouteTally tally) {
+    /** One window's extract, reduced to typed rows. Built on a worker thread, consumed on the caller's. */
+    private record WindowExtract(LocalDate start, LocalDate end, EiaClient.Fetched fetched, List<OutageRow> rows,
+            List<ObjectNode> rejected, Map<String, Long> rejectReasons, long duplicateKeys) {}
+
+    private WindowExtract extractWindow(Route route, LocalDate start, LocalDate end) {
         // Keyed map: if EIA returns the same key twice in one extract, the last occurrence wins.
         Map<List<Object>, OutageRow> byKey = new LinkedHashMap<>();
         Map<String, Long> rejectReasons = new TreeMap<>();
@@ -222,7 +254,19 @@ public class Connector {
                 }
             }
         });
-        List<OutageRow> rows = new ArrayList<>(byKey.values());
+        return new WindowExtract(start, end, fetched, new ArrayList<>(byKey.values()), rejected, rejectReasons,
+                duplicates[0]);
+    }
+
+    private void storeWindow(Route route, WindowExtract extract, String runId, Instant ingestedAt,
+            RouteTally tally) {
+        EiaClient.Fetched fetched = extract.fetched();
+        List<OutageRow> rows = extract.rows();
+        List<ObjectNode> rejected = extract.rejected();
+        Map<String, Long> rejectReasons = extract.rejectReasons();
+        LocalDate start = extract.start();
+        LocalDate end = extract.end();
+        long duplicateKeys = extract.duplicateKeys();
 
         tally.fetched += fetched.rows();
         tally.reportedTotal += fetched.reportedTotal();
@@ -245,14 +289,14 @@ public class Connector {
 
         MergeResult merge = store.merge(route, rows, runId, ingestedAt);
         tally.valid += rows.size();
-        tally.duplicateKeys += duplicates[0];
+        tally.duplicateKeys += duplicateKeys;
         tally.outageAboveCapacity += rows.stream().filter(r -> r.outageMw() > r.capacityMw()).count();
         tally.missingPercent += rows.stream().filter(r -> r.percentOutage() == null).count();
         tally.inserted += merge.inserted();
         tally.updated += merge.updated();
         tally.windowsStored++;
         log.info("{}: {}..{} fetched={} valid={} rejected={} duplicateKeys={} inserted={} updated={} stored={}",
-                route.datasetName(), start, end, fetched.rows(), rows.size(), rejected.size(), duplicates[0],
+                route.datasetName(), start, end, fetched.rows(), rows.size(), rejected.size(), duplicateKeys,
                 merge.inserted(), merge.updated(), merge.rowsAfter());
     }
 

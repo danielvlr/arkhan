@@ -81,7 +81,7 @@ final class StubEia implements AutoCloseable {
 
     ConnectorConfig config(Path dataDir, int pageSize) {
         return new ConnectorConfig("test-key-123", baseUrl(), dataDir, pageSize, 4, Duration.ofMillis(100),
-                Duration.ZERO, Duration.ofSeconds(5), 30, 0.01);
+                Duration.ZERO, Duration.ofSeconds(5), 30, 0.01, 2);
     }
 
     static String fixture(String name) {
