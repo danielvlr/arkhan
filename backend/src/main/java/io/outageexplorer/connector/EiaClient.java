@@ -12,6 +12,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,12 +48,22 @@ public class EiaClient {
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
     }
 
-    /**
-     * Fetches every row of a route from {@code start} (inclusive, null = full history).
-     * Throws rather than returning a partial list: a silent short read would look like valid data.
-     */
+    /** Convenience for small extracts and tests: collects every page in memory. */
     public List<JsonNode> fetchAll(Route route, LocalDate start) {
         List<JsonNode> all = new ArrayList<>();
+        fetchAll(route, start, all::addAll);
+        return all;
+    }
+
+    /**
+     * Streams every row of a route from {@code start} (inclusive, null = full history) to
+     * {@code pageConsumer}, one page at a time, and returns the number of rows delivered.
+     * The facility and generator routes hold ~700k rows each; keeping every raw JSON node
+     * in memory at once costs hundreds of MB, so callers reduce each page as it arrives.
+     * Throws rather than stopping early: a silent short read would look like valid data.
+     */
+    public long fetchAll(Route route, LocalDate start, Consumer<List<JsonNode>> pageConsumer) {
+        long fetched = 0;
         int offset = 0;
         long total = -1;
         while (true) {
@@ -63,9 +74,10 @@ public class EiaClient {
                         + page.total() + " while paginating");
             }
             total = page.total();
-            all.addAll(page.rows());
-            log.info("{}: fetched {}/{} rows (offset {})", route.datasetName(), all.size(), total, offset);
-            if (all.size() >= total) {
+            pageConsumer.accept(page.rows());
+            fetched += page.rows().size();
+            log.info("{}: fetched {}/{} rows (offset {})", route.datasetName(), fetched, total, offset);
+            if (fetched >= total) {
                 break;
             }
             if (page.rows().isEmpty()) {
@@ -75,7 +87,7 @@ public class EiaClient {
             offset += page.rows().size();
             pause(config.minRequestInterval());
         }
-        return all;
+        return fetched;
     }
 
     Page fetchPage(Route route, LocalDate start, int offset) {
@@ -162,9 +174,17 @@ public class EiaClient {
                 || !response.has("total")) {
             throw new MalformedPayload("body has no response.data / response.total");
         }
-        JsonNode warnings = response.get("warnings");
+        // Warnings sit at the top level of the body, beside "response". "incomplete return" is
+        // sent on every page of a paginated read, so it is expected; anything else is worth a look.
+        JsonNode warnings = root.get("warnings");
         if (warnings != null && warnings.isArray()) {
-            warnings.forEach(w -> log.warn("{}: EIA warning: {}", route.datasetName(), w));
+            for (JsonNode w : warnings) {
+                if ("incomplete return".equals(w.path("warning").asText())) {
+                    log.debug("{}: EIA warning: {}", route.datasetName(), w);
+                } else {
+                    log.warn("{}: EIA warning: {}", route.datasetName(), w);
+                }
+            }
         }
         long total;
         try {

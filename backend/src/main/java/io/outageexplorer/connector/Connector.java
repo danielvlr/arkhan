@@ -134,32 +134,35 @@ public class Connector {
 
     private RouteReport load(Route route, LocalDate start, String runId, Instant ingestedAt) {
         log.info("{}: extracting from {}", route.datasetName(), start == null ? "the beginning" : start);
-        List<JsonNode> raw = client.fetchAll(route, start);
 
         // Keyed map: if EIA returns the same key twice in one extract, the last occurrence wins.
         Map<List<Object>, OutageRow> byKey = new LinkedHashMap<>();
         Map<String, Long> rejectReasons = new TreeMap<>();
         List<ObjectNode> rejected = new ArrayList<>();
-        long duplicateKeys = 0;
-        for (JsonNode node : raw) {
-            RowValidator.Result result = RowValidator.validate(route, node);
-            if (!result.valid()) {
-                rejectReasons.merge(result.rejectReason(), 1L, Long::sum);
-                ObjectNode entry = JSON.createObjectNode();
-                entry.put("reason", result.rejectReason());
-                entry.set("row", node);
-                rejected.add(entry);
-                continue;
+        long[] duplicates = {0};
+        // Each page is reduced to typed rows as it arrives; the raw JSON is not kept.
+        long fetched = client.fetchAll(route, start, page -> {
+            for (JsonNode node : page) {
+                RowValidator.Result result = RowValidator.validate(route, node);
+                if (!result.valid()) {
+                    rejectReasons.merge(result.rejectReason(), 1L, Long::sum);
+                    ObjectNode entry = JSON.createObjectNode();
+                    entry.put("reason", result.rejectReason());
+                    entry.set("row", node);
+                    rejected.add(entry);
+                    continue;
+                }
+                OutageRow row = result.row();
+                List<Object> key = new ArrayList<>();
+                key.add(row.period());
+                key.add(row.facilityId());
+                key.add(row.generatorId());
+                if (byKey.put(key, row) != null) {
+                    duplicates[0]++;
+                }
             }
-            OutageRow row = result.row();
-            List<Object> key = new ArrayList<>();
-            key.add(row.period());
-            key.add(row.facilityId());
-            key.add(row.generatorId());
-            if (byKey.put(key, row) != null) {
-                duplicateKeys++;
-            }
-        }
+        });
+        long duplicateKeys = duplicates[0];
         List<OutageRow> rows = new ArrayList<>(byKey.values());
 
         if (!rejected.isEmpty()) {
@@ -169,11 +172,11 @@ public class Connector {
             log.warn("{}: {} rows rejected {} -> {}", route.datasetName(), rejected.size(), rejectReasons,
                     quarantine);
         }
-        double rejectRatio = raw.isEmpty() ? 0 : (double) rejected.size() / raw.size();
+        double rejectRatio = fetched == 0 ? 0 : (double) rejected.size() / fetched;
         if (rejectRatio > config.maxRejectRatio()) {
             throw new BadDataException(String.format(
                     "%d of %d rows rejected (%.1f%%, limit %.1f%%) %s; nothing was stored for this route",
-                    rejected.size(), raw.size(), rejectRatio * 100, config.maxRejectRatio() * 100, rejectReasons));
+                    rejected.size(), fetched, rejectRatio * 100, config.maxRejectRatio() * 100, rejectReasons));
         }
 
         long outageAboveCapacity = rows.stream().filter(r -> r.outageMw() > r.capacityMw()).count();
@@ -182,9 +185,9 @@ public class Connector {
         MergeResult merge = store.merge(route, rows, runId, ingestedAt);
         LocalDate watermark = store.maxPeriod(route);
         log.info("{}: fetched={} valid={} rejected={} duplicateKeys={} inserted={} updated={} stored={} watermark={}",
-                route.datasetName(), raw.size(), rows.size(), rejected.size(), duplicateKeys, merge.inserted(),
+                route.datasetName(), fetched, rows.size(), rejected.size(), duplicateKeys, merge.inserted(),
                 merge.updated(), merge.rowsAfter(), watermark);
-        return new RouteReport(route.datasetName(), true, null, start, raw.size(), rows.size(), rejected.size(),
+        return new RouteReport(route.datasetName(), true, null, start, fetched, rows.size(), rejected.size(),
                 rejectReasons, duplicateKeys, outageAboveCapacity, missingPercent, merge.rowsBefore(),
                 merge.inserted(), merge.updated(), merge.rowsAfter(), watermark);
     }
