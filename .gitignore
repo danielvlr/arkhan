@@ -1,0 +1,19 @@
+# secrets: never commit
+.env
+.env.*
+!.env.example
+
+# local data produced by the connector (re-creatable from EIA)
+data/
+
+# build output
+target/
+node_modules/
+dist/
+
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
