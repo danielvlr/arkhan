@@ -7,7 +7,7 @@ Built part by part. Status:
 | Part | Status |
 |---|---|
 | 1. Data connector | done, loaded with real data |
-| 2. Data model & verification | not started |
+| 2. Data model & verification | done: see `docs/ER.md`, `FINDINGS.md`, `DECISIONS.md` |
 | 3. Backend service | not started |
 | 4. Web application | not started |
 
@@ -25,6 +25,13 @@ cd backend
 ```
 
 `.env` and `data/` are git-ignored. The key is only ever read from the environment (or `.env`).
+
+## Documents
+
+- `FINDINGS.md`: reconciliation of the three grains and the anomalies found, with the queries.
+- `DECISIONS.md`: the open questions of the brief, each with the choice, an alternative and why.
+- `docs/ER.md`: data model, ER diagram, keys, types, metric definition.
+- `NOTES.md`: engineering notes (AI use, what it got wrong, how the work was verified).
 
 ## Part 1: Data connector
 
@@ -103,6 +110,46 @@ generator 718,172.
 
 The API key is sent as a query parameter (EIA requires it), so URLs are redacted in every log
 line, exception and run record.
+
+## Part 2: Data model
+
+The loader rebuilds the model after every successful load. To rebuild it alone:
+
+```
+cd backend
+./mvnw -q compile exec:java -Dexec.mainClass=io.outageexplorer.model.ModelCli
+```
+
+Eight Parquet files in `data/model/`, each defined by one SELECT in
+`backend/src/main/resources/model/`:
+
+| Dataset | Grain | What it is |
+|---|---|---|
+| `fact_generator_outage` | day, facility, generator | Source of truth. Recomputed percentage, full-outage streak. |
+| `fact_facility_outage` | day, facility | Published values beside the sum of the facility's generators and the gap. |
+| `fact_national_outage` | day | As published. |
+| `dim_facility` | facility | Name, first and last day, whether it is still listed. |
+| `dim_generator` | facility, generator | First and last day, days absent, capacity. |
+| `metric_fleet_offline_daily` | calendar day | US-08: share of fleet capacity offline, with the context needed to read it. |
+| `dq_reconciliation_daily` | calendar day | Fleet totals per grain, largest gap, status. |
+| `dq_issues` | finding | Result of the automated data-quality checks. |
+
+To query the data from the command line (raw routes are `raw_national`, `raw_facility`,
+`raw_generator`; model datasets go by their names):
+
+```
+./mvnw -q exec:java -Dexec.mainClass=io.outageexplorer.tools.SqlCli -Dexec.args="'SELECT * FROM dq_issues LIMIT 5'"
+./mvnw -q exec:java -Dexec.mainClass=io.outageexplorer.tools.SqlCli -Dexec.args=../findings/02_anomalies.sql
+```
+
+### Known limitations (Part 2)
+
+- The model is rebuilt in full on every load. Fine at this size (1.1 million rows), not at a
+  hundred times it.
+- No history of the model or of revised values: a refresh that changes a past value overwrites
+  it. The raw rows record the run that last changed them (`_run_id`, `_ingested_at`), not the
+  previous value.
+- The 365-day threshold for "long outage" is a judgement call.
 
 ### Known limitations (Part 1)
 
