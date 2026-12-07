@@ -8,7 +8,7 @@ Built part by part. Status:
 |---|---|
 | 1. Data connector | done, loaded with real data |
 | 2. Data model & verification | done: see `docs/ER.md`, `FINDINGS.md`, `DECISIONS.md` |
-| 3. Backend service | not started |
+| 3. Backend service | done |
 | 4. Web application | not started |
 
 ## Requirements
@@ -25,6 +25,27 @@ cd backend
 ```
 
 `.env` and `data/` are git-ignored. The key is only ever read from the environment (or `.env`).
+
+## Run the service
+
+```
+cd backend
+./mvnw spring-boot:run        # Windows: mvnw.cmd spring-boot:run
+```
+
+The API listens on http://localhost:8080. It serves whatever is in `data/model/`; load the data
+first (Part 1) or start it empty and let the Admin run a refresh.
+
+### Test users
+
+| User | Password | Role | Can do |
+|---|---|---|---|
+| `viewer` | `viewer-demo` | VIEWER | Catalog, preview and SQL over the two national datasets. |
+| `analyst` | `analyst-demo` | ANALYST | Catalog, preview and SQL over all eight datasets. |
+| `admin` | `admin-demo` | ADMIN | Everything an Analyst can do, plus refresh. |
+
+These are seeded demo accounts. The passwords can be overridden with `SEED_*_PASSWORD`, and the
+token signing key with `AUTH_TOKEN_SECRET` (see `.env.example`).
 
 ## Documents
 
@@ -141,6 +162,74 @@ To query the data from the command line (raw routes are `raw_national`, `raw_fac
 ./mvnw -q exec:java -Dexec.mainClass=io.outageexplorer.tools.SqlCli -Dexec.args="'SELECT * FROM dq_issues LIMIT 5'"
 ./mvnw -q exec:java -Dexec.mainClass=io.outageexplorer.tools.SqlCli -Dexec.args=../findings/02_anomalies.sql
 ```
+
+## Part 3: Backend service
+
+### API
+
+All endpoints except login and health need `Authorization: Bearer <token>`.
+
+| Method and path | Who | What |
+|---|---|---|
+| `POST /api/auth/login` | anyone | `{username, password}` to `{token, expiresAt, user}`. |
+| `GET /api/me` | any user | Name, role, whether the user may refresh. |
+| `GET /api/datasets` | any user | The datasets this user may read, with columns, types, descriptions, row counts and metric definitions. |
+| `GET /api/datasets/{name}` | per dataset | One dataset. |
+| `GET /api/datasets/{name}/rows?from=&to=&facility=&page=&size=` | per dataset | A page of rows, filtered by date range and facility. |
+| `POST /api/query` | per dataset referenced | `{sql}` to `{columns, rows, rowCount, truncated, elapsedMs, datasets}`. |
+| `POST /api/refresh` | Admin | `{mode: "incremental" or "full"}`. Answers 202 with a job. |
+| `GET /api/refresh/{id}`, `GET /api/refresh` | Admin | Job status; recent jobs. |
+| `GET /actuator/health` | anyone | `{"status":"UP"}`. |
+
+Errors always have the same shape: `{"error": {"code": "...", "message": "..."}}`.
+
+| Status | Codes |
+|---|---|
+| 400 | `INVALID_REQUEST`, `INVALID_SQL`, `QUERY_FAILED` |
+| 401 | `UNAUTHENTICATED`, `INVALID_CREDENTIALS` |
+| 403 | `FORBIDDEN` |
+| 404 | `DATASET_NOT_FOUND`, `JOB_NOT_FOUND`, `NOT_FOUND` |
+| 408 | `QUERY_TIMEOUT` |
+| 409 | `REFRESH_IN_PROGRESS` |
+| 503 | `DATA_NOT_LOADED` |
+
+Example:
+
+```
+TOKEN=$(curl -s localhost:8080/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"analyst","password":"analyst-demo"}' | sed 's/.*"token":"\([^"]*\)".*/\1/')
+curl -s localhost:8080/api/query -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT period, offline_share_pct FROM metric_fleet_offline_daily ORDER BY period DESC LIMIT 5"}'
+```
+
+### How authorization works
+
+1. **Authentication** (`SecurityConfig`): every request except login and health must carry a
+   token this service signed. Tokens are JWTs (HS256) with the user's name and role.
+2. **One policy class** (`AccessPolicy`): datasets are classified `NATIONAL` or `DETAIL` in
+   `catalog.json`; a role is cleared for classifications. Catalog, preview, SQL and refresh all
+   call it before reading anything.
+3. **SQL** (`QueryService`, `SqlInspector`): the statement is parsed by DuckDB, must be a single
+   SELECT, and every table in its syntax tree must be a dataset the user may read. One
+   forbidden table anywhere refuses the whole query.
+4. **Sandbox** (`QueryEngine`): each role's queries run in an in-memory database that contains
+   only that role's datasets, with file and network access off, configuration locked, a
+   timeout, a row cap, and a transaction that is always rolled back. This still holds if
+   step 3 has a bug.
+
+`DECISIONS.md` items 5, 6, 11 and 12 give the reasoning.
+
+### Known limitations (Part 3)
+
+- Authentication is simplified: three seeded users, no password change, no lockout or rate
+  limit on login, no token revocation. A token keeps its role until it expires (8 hours).
+- Refresh jobs are kept in memory and lost on restart; one instance only.
+- The query row cap is fixed per request; there is no pagination of SQL results and no result
+  cache.
+- `range()`, `PIVOT` and other table functions are refused by the SQL allowlist.
+- No OpenAPI document; the table above is the contract.
+- The whole model is held in memory (one full copy, plus the Viewer's two small datasets).
+  Fine for 1.2 million rows; the footprint was not measured.
 
 ### Known limitations (Part 2)
 
