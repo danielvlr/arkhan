@@ -40,7 +40,7 @@ public class DatasetController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
             @RequestParam(required = false) String facility,
             @RequestParam(defaultValue = "0") int page,
-            @RequestParam(defaultValue = "50") int size) {
+            @RequestParam(required = false) Integer size) {
         return datasets.preview(AppUser.from(jwt), name, from, to, facility, page, size);
     }
 }

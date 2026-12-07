@@ -30,6 +30,8 @@ public class DatasetService {
     public record Page(String dataset, List<ColumnView> columns, List<List<Object>> rows, int page, int size,
             long totalRows, long totalPages) {}
 
+    private static final int DEFAULT_PAGE_SIZE = 50;
+
     private final Catalog catalog;
     private final AccessPolicy policy;
     private final QueryEngine engine;
@@ -57,8 +59,9 @@ public class DatasetService {
      * Values are bound as parameters; the only identifiers in the SQL come from the catalog.
      */
     public Page preview(AppUser user, String name, LocalDate from, LocalDate to, String facility, int page,
-            int size) {
+            Integer requestedSize) {
         DatasetDef dataset = authorized(user, name);
+        int size = requestedSize != null ? requestedSize : Math.min(DEFAULT_PAGE_SIZE, limits.maxPageSize());
         if (page < 0 || size < 1 || size > limits.maxPageSize()) {
             throw ApiException.badRequest("INVALID_REQUEST", "page must be >= 0 and size between 1 and "
                     + limits.maxPageSize());
@@ -76,13 +79,15 @@ public class DatasetService {
 
         List<String> conditions = new ArrayList<>();
         List<Object> parameters = new ArrayList<>();
+        // Dates are bound as ISO text and cast in SQL: no JDBC date type, so no time zone can
+        // shift the day on the way in.
         if (from != null) {
-            conditions.add(dataset.periodColumn() + " >= ?");
-            parameters.add(java.sql.Date.valueOf(from));
+            conditions.add(dataset.periodColumn() + " >= CAST(? AS DATE)");
+            parameters.add(from.toString());
         }
         if (to != null) {
-            conditions.add(dataset.periodColumn() + " <= ?");
-            parameters.add(java.sql.Date.valueOf(to));
+            conditions.add(dataset.periodColumn() + " <= CAST(? AS DATE)");
+            parameters.add(to.toString());
         }
         if (facility != null) {
             conditions.add(dataset.facilityColumn() + " = ?");
