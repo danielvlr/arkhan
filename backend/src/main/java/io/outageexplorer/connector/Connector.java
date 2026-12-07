@@ -36,11 +36,16 @@ import org.slf4j.LoggerFactory;
  * <p>Failure policy (documented in the README):
  * <ul>
  *   <li>bad credentials abort the run at once: every other route would fail the same way;</li>
- *   <li>any other failure fails that route only; its stored file is left as it was;</li>
- *   <li>bad rows are quarantined, and if they exceed {@code maxRejectRatio} of a route's extract
- *       the route fails without storing anything, because that much bad data means the source or
- *       our understanding of it has changed.</li>
+ *   <li>any other failure fails that route only, at the window where it happened;</li>
+ *   <li>bad rows are quarantined, and if they exceed {@code maxRejectRatio} of a window's extract
+ *       the window is not stored and the route fails, because that much bad data means the source
+ *       or our understanding of it has changed.</li>
  * </ul>
+ *
+ * <p>A route is extracted in calendar-year windows, each merged as soon as it is validated. The
+ * facility and generator routes are ~700k rows and take many minutes end to end; with windows a
+ * failure late in the run keeps everything already merged, and the re-run only costs requests,
+ * never duplicates (the merge is an upsert).
  */
 public class Connector {
 
@@ -74,6 +79,14 @@ public class Connector {
     }
 
     public RunReport run(Mode mode) {
+        return run(mode, null, null);
+    }
+
+    /**
+     * @param from overrides the first period to extract (null = decided by {@code mode})
+     * @param to overrides the last period to extract (null = the route's latest available period)
+     */
+    public RunReport run(Mode mode, LocalDate from, LocalDate to) {
         Path meta = config.dataDir().resolve("_meta");
         try {
             Files.createDirectories(meta);
@@ -87,7 +100,7 @@ public class Connector {
             if (lock == null) {
                 throw new AlreadyRunningException();
             }
-            return runLocked(mode, meta);
+            return runLocked(mode, from, to, meta);
         } catch (java.nio.channels.OverlappingFileLockException e) {
             throw new AlreadyRunningException();
         } catch (IOException e) {
@@ -95,32 +108,31 @@ public class Connector {
         }
     }
 
-    private RunReport runLocked(Mode mode, Path meta) {
+    private RunReport runLocked(Mode mode, LocalDate from, LocalDate to, Path meta) {
         Instant startedAt = clock.instant();
         String runId = RUN_ID.format(startedAt) + "-" + UUID.randomUUID().toString().substring(0, 8);
-        log.info("Run {} started (mode {}, {})", runId, mode, config);
+        log.info("Run {} started (mode {}, from {}, to {}, {})", runId, mode, from, to, config);
 
         List<RouteReport> reports = new ArrayList<>();
         String abortReason = null;
         for (Route route : Route.values()) {
-            LocalDate stored = store.maxPeriod(route);
-            LocalDate start = mode == Mode.INCREMENTAL && stored != null
-                    ? stored.minusDays(config.lookbackDays())
-                    : null;
             if (abortReason != null) {
-                reports.add(RouteReport.failed(route, start, "skipped: " + abortReason, store.count(route), stored));
+                reports.add(new RouteTally(route, store.count(route)).failed("skipped: " + abortReason,
+                        store.maxPeriod(route)));
                 continue;
             }
+            RouteTally tally = new RouteTally(route, store.count(route));
             try {
-                reports.add(load(route, start, runId, startedAt));
+                load(route, mode, from, to, runId, startedAt, tally);
+                reports.add(tally.succeeded(store.maxPeriod(route)));
             } catch (EiaException.Auth e) {
                 abortReason = e.getMessage();
                 log.error("{}: {} - aborting run, no route can succeed without valid credentials",
                         route.datasetName(), e.getMessage());
-                reports.add(RouteReport.failed(route, start, e.getMessage(), store.count(route), stored));
+                reports.add(tally.failed(e.getMessage(), store.maxPeriod(route)));
             } catch (RuntimeException e) {
-                log.error("{}: failed, stored data left untouched: {}", route.datasetName(), e.getMessage());
-                reports.add(RouteReport.failed(route, start, e.getMessage(), store.count(route), stored));
+                log.error("{}: failed: {}", route.datasetName(), e.getMessage());
+                reports.add(tally.failed(e.getMessage(), store.maxPeriod(route)));
             }
         }
 
@@ -132,16 +144,64 @@ public class Connector {
         return report;
     }
 
-    private RouteReport load(Route route, LocalDate start, String runId, Instant ingestedAt) {
-        log.info("{}: extracting from {}", route.datasetName(), start == null ? "the beginning" : start);
+    private void load(Route route, Mode mode, LocalDate from, LocalDate to, String runId, Instant ingestedAt,
+            RouteTally tally) {
+        EiaClient.RouteMetadata metadata = client.fetchMetadata(route);
+        // Schema drift check: if EIA renames or drops what we depend on, stop before reading 700k rows.
+        List<String> missing = new ArrayList<>();
+        for (String column : List.of("capacity", "outage", "percentOutage")) {
+            if (!metadata.dataColumns().contains(column)) {
+                missing.add("data column " + column);
+            }
+        }
+        if (route.hasFacility() && !metadata.facets().contains("facility")) {
+            missing.add("facet facility");
+        }
+        if (route.hasGenerator() && !metadata.facets().contains("generator")) {
+            missing.add("facet generator");
+        }
+        if (!missing.isEmpty()) {
+            throw new BadDataException("route metadata no longer lists " + missing + "; the schema changed");
+        }
 
+        LocalDate stored = store.maxPeriod(route);
+        LocalDate start = from != null ? from
+                : mode == Mode.INCREMENTAL && stored != null ? stored.minusDays(config.lookbackDays())
+                : metadata.startPeriod();
+        if (start.isBefore(metadata.startPeriod())) {
+            start = metadata.startPeriod();
+        }
+        LocalDate end = to != null ? to : metadata.endPeriod();
+        tally.requestedStart = start;
+        tally.requestedEnd = end;
+        log.info("{}: extracting {}..{} (available {}..{})", route.datasetName(), start, end,
+                metadata.startPeriod(), metadata.endPeriod());
+
+        for (LocalDate windowStart = start; !windowStart.isAfter(end);
+                windowStart = LocalDate.of(windowStart.getYear() + 1, 1, 1)) {
+            LocalDate yearEnd = LocalDate.of(windowStart.getYear(), 12, 31);
+            LocalDate windowEnd = yearEnd.isAfter(end) ? end : yearEnd;
+            try {
+                loadWindow(route, windowStart, windowEnd, runId, ingestedAt, tally);
+            } catch (EiaException.Auth e) {
+                throw e;
+            } catch (RuntimeException e) {
+                throw new WindowFailedException("window " + windowStart + ".." + windowEnd + ": " + e.getMessage()
+                        + (tally.windowsStored > 0 ? " (" + tally.windowsStored + " earlier windows were stored)"
+                                : ""), e);
+            }
+        }
+    }
+
+    private void loadWindow(Route route, LocalDate start, LocalDate end, String runId, Instant ingestedAt,
+            RouteTally tally) {
         // Keyed map: if EIA returns the same key twice in one extract, the last occurrence wins.
         Map<List<Object>, OutageRow> byKey = new LinkedHashMap<>();
         Map<String, Long> rejectReasons = new TreeMap<>();
         List<ObjectNode> rejected = new ArrayList<>();
         long[] duplicates = {0};
         // Each page is reduced to typed rows as it arrives; the raw JSON is not kept.
-        long fetched = client.fetchAll(route, start, page -> {
+        EiaClient.Fetched fetched = client.fetchAll(route, start, end, page -> {
             for (JsonNode node : page) {
                 RowValidator.Result result = RowValidator.validate(route, node);
                 if (!result.valid()) {
@@ -162,34 +222,76 @@ public class Connector {
                 }
             }
         });
-        long duplicateKeys = duplicates[0];
         List<OutageRow> rows = new ArrayList<>(byKey.values());
 
+        tally.fetched += fetched.rows();
+        tally.reportedTotal += fetched.reportedTotal();
+        tally.rejected += rejected.size();
+        rejectReasons.forEach((reason, n) -> tally.rejectReasons.merge(reason, n, Long::sum));
         if (!rejected.isEmpty()) {
             Path quarantine = config.dataDir().resolve("rejected").resolve(route.datasetName())
-                    .resolve(runId + ".jsonl");
+                    .resolve(runId + "_" + start + ".jsonl");
             writeLines(quarantine, rejected);
             log.warn("{}: {} rows rejected {} -> {}", route.datasetName(), rejected.size(), rejectReasons,
                     quarantine);
         }
-        double rejectRatio = fetched == 0 ? 0 : (double) rejected.size() / fetched;
+        double rejectRatio = fetched.rows() == 0 ? 0 : (double) rejected.size() / fetched.rows();
         if (rejectRatio > config.maxRejectRatio()) {
             throw new BadDataException(String.format(
-                    "%d of %d rows rejected (%.1f%%, limit %.1f%%) %s; nothing was stored for this route",
-                    rejected.size(), fetched, rejectRatio * 100, config.maxRejectRatio() * 100, rejectReasons));
+                    "%d of %d rows rejected (%.1f%%, limit %.1f%%) %s; nothing was stored for this window",
+                    rejected.size(), fetched.rows(), rejectRatio * 100, config.maxRejectRatio() * 100,
+                    rejectReasons));
         }
 
-        long outageAboveCapacity = rows.stream().filter(r -> r.outageMw() > r.capacityMw()).count();
-        long missingPercent = rows.stream().filter(r -> r.percentOutage() == null).count();
-
         MergeResult merge = store.merge(route, rows, runId, ingestedAt);
-        LocalDate watermark = store.maxPeriod(route);
-        log.info("{}: fetched={} valid={} rejected={} duplicateKeys={} inserted={} updated={} stored={} watermark={}",
-                route.datasetName(), fetched, rows.size(), rejected.size(), duplicateKeys, merge.inserted(),
-                merge.updated(), merge.rowsAfter(), watermark);
-        return new RouteReport(route.datasetName(), true, null, start, fetched, rows.size(), rejected.size(),
-                rejectReasons, duplicateKeys, outageAboveCapacity, missingPercent, merge.rowsBefore(),
-                merge.inserted(), merge.updated(), merge.rowsAfter(), watermark);
+        tally.valid += rows.size();
+        tally.duplicateKeys += duplicates[0];
+        tally.outageAboveCapacity += rows.stream().filter(r -> r.outageMw() > r.capacityMw()).count();
+        tally.missingPercent += rows.stream().filter(r -> r.percentOutage() == null).count();
+        tally.inserted += merge.inserted();
+        tally.updated += merge.updated();
+        tally.windowsStored++;
+        log.info("{}: {}..{} fetched={} valid={} rejected={} duplicateKeys={} inserted={} updated={} stored={}",
+                route.datasetName(), start, end, fetched.rows(), rows.size(), rejected.size(), duplicates[0],
+                merge.inserted(), merge.updated(), merge.rowsAfter());
+    }
+
+    /** Running totals for one route across its windows. */
+    private static final class RouteTally {
+        final Route route;
+        final long rowsBefore;
+        LocalDate requestedStart;
+        LocalDate requestedEnd;
+        long fetched;
+        long reportedTotal;
+        long valid;
+        long rejected;
+        final Map<String, Long> rejectReasons = new TreeMap<>();
+        long duplicateKeys;
+        long outageAboveCapacity;
+        long missingPercent;
+        long inserted;
+        long updated;
+        int windowsStored;
+
+        RouteTally(Route route, long rowsBefore) {
+            this.route = route;
+            this.rowsBefore = rowsBefore;
+        }
+
+        RouteReport succeeded(LocalDate watermark) {
+            return report(true, null, watermark);
+        }
+
+        RouteReport failed(String error, LocalDate watermark) {
+            return report(false, error, watermark);
+        }
+
+        private RouteReport report(boolean ok, String error, LocalDate watermark) {
+            return new RouteReport(route.datasetName(), ok, error, requestedStart, requestedEnd, fetched,
+                    reportedTotal, valid, rejected, rejectReasons, duplicateKeys, outageAboveCapacity,
+                    missingPercent, rowsBefore, inserted, updated, rowsBefore + inserted, watermark);
+        }
     }
 
     private static void appendRunLog(Path file, RunReport report) {
@@ -218,6 +320,12 @@ public class Connector {
     public static class BadDataException extends RuntimeException {
         public BadDataException(String message) {
             super(message);
+        }
+    }
+
+    public static class WindowFailedException extends RuntimeException {
+        public WindowFailedException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 

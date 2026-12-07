@@ -11,6 +11,8 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -48,50 +50,102 @@ public class EiaClient {
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
     }
 
+    /** What a paginated read delivered versus what the API claimed it would. */
+    public record Fetched(long rows, long reportedTotal) {}
+
+    /** What the route's metadata endpoint says is available. */
+    public record RouteMetadata(LocalDate startPeriod, LocalDate endPeriod, Set<String> dataColumns,
+            Set<String> facets) {}
+
     /** Convenience for small extracts and tests: collects every page in memory. */
     public List<JsonNode> fetchAll(Route route, LocalDate start) {
         List<JsonNode> all = new ArrayList<>();
-        fetchAll(route, start, all::addAll);
+        fetchAll(route, start, null, all::addAll);
         return all;
     }
 
     /**
-     * Streams every row of a route from {@code start} (inclusive, null = full history) to
-     * {@code pageConsumer}, one page at a time, and returns the number of rows delivered.
-     * The facility and generator routes hold ~700k rows each; keeping every raw JSON node
-     * in memory at once costs hundreds of MB, so callers reduce each page as it arrives.
-     * Throws rather than stopping early: a silent short read would look like valid data.
+     * Streams every row of a route between {@code start} and {@code end} (both inclusive, null =
+     * unbounded) to {@code pageConsumer}, one page at a time.
+     *
+     * <p>The read ends at the first page shorter than the page size. {@code response.total} is NOT
+     * used to decide when to stop, because it cannot be trusted: on the facility route it reports
+     * the generator-grain row count (e.g. total=93 for a day that has 54 facility rows). When the
+     * rows delivered differ from the total, the end is confirmed with one extra request that must
+     * come back empty; otherwise a truncated page could pass for the last one.
      */
-    public long fetchAll(Route route, LocalDate start, Consumer<List<JsonNode>> pageConsumer) {
+    public Fetched fetchAll(Route route, LocalDate start, LocalDate end, Consumer<List<JsonNode>> pageConsumer) {
         long fetched = 0;
         int offset = 0;
         long total = -1;
         while (true) {
-            Page page = fetchPage(route, start, offset);
+            Page page = fetchPage(route, start, end, offset);
             if (total >= 0 && page.total() != total) {
                 // The result set changed between pages (EIA published mid-run): offsets are no longer comparable.
                 throw new EiaException.Inconsistent(route.datasetName() + ": total changed from " + total + " to "
                         + page.total() + " while paginating");
             }
             total = page.total();
+            int size = page.rows().size();
             pageConsumer.accept(page.rows());
-            fetched += page.rows().size();
-            log.info("{}: fetched {}/{} rows (offset {})", route.datasetName(), fetched, total, offset);
-            if (fetched >= total) {
+            fetched += size;
+            log.info("{}: fetched {} rows (offset {}, reported total {})", route.datasetName(), fetched, offset,
+                    total);
+            if (size < config.pageSize()) {
+                if (fetched != total && size > 0) {
+                    pause(config.minRequestInterval());
+                    Page probe = fetchPage(route, start, end, offset + size);
+                    if (!probe.rows().isEmpty()) {
+                        throw new EiaException.Inconsistent(route.datasetName() + ": page at offset " + offset
+                                + " had " + size + " rows (page size " + config.pageSize()
+                                + ") but more rows follow it");
+                    }
+                }
                 break;
             }
-            if (page.rows().isEmpty()) {
-                throw new EiaException.Inconsistent(route.datasetName() + ": empty page at offset " + offset
-                        + " but total says " + total);
-            }
-            offset += page.rows().size();
+            offset += size;
             pause(config.minRequestInterval());
         }
-        return fetched;
+        if (fetched != total) {
+            log.warn("{}: API reported total={} but delivered {} rows for {}..{}", route.datasetName(), total,
+                    fetched, start, end);
+        }
+        return new Fetched(fetched, total);
     }
 
-    Page fetchPage(Route route, LocalDate start, int offset) {
-        URI uri = buildUri(route, start, offset);
+    /** Reads the route's metadata: available period range, data columns and facets. */
+    public RouteMetadata fetchMetadata(Route route) {
+        String base = config.baseUrl().toString().replaceAll("/+$", "");
+        URI uri = URI.create(base + "/nuclear-outages/" + route.apiPath() + "/?api_key=" + config.apiKey());
+        return get(route, uri, body -> {
+            JsonNode response = readTree(body).get("response");
+            if (response == null || !response.has("startPeriod") || !response.has("endPeriod")) {
+                throw new MalformedPayload("metadata has no response.startPeriod / endPeriod");
+            }
+            Set<String> columns = new TreeSet<>();
+            response.path("data").fieldNames().forEachRemaining(columns::add);
+            Set<String> facets = new TreeSet<>();
+            response.path("facets").forEach(f -> facets.add(f.path("id").asText()));
+            try {
+                return new RouteMetadata(LocalDate.parse(response.get("startPeriod").asText()),
+                        LocalDate.parse(response.get("endPeriod").asText()), columns, facets);
+            } catch (java.time.format.DateTimeParseException e) {
+                throw new MalformedPayload("metadata period is not a date: " + e.getMessage());
+            }
+        });
+    }
+
+    Page fetchPage(Route route, LocalDate start, LocalDate end, int offset) {
+        return get(route, buildUri(route, start, end, offset), body -> parse(route, body));
+    }
+
+    @FunctionalInterface
+    private interface BodyParser<T> {
+        T parse(String body) throws MalformedPayload;
+    }
+
+    /** GET with the retry policy: retry 429 / 5xx / IO errors / unreadable bodies, fail fast on other 4xx. */
+    private <T> T get(Route route, URI uri, BodyParser<T> parser) {
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(config.requestTimeout())
                 .header("Accept", "application/json")
@@ -105,7 +159,7 @@ public class EiaClient {
                 HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
                 int status = response.statusCode();
                 if (status == 200) {
-                    return parse(route, response.body());
+                    return parser.parse(response.body());
                 }
                 if (status == 401 || status == 403) {
                     throw new EiaException.Auth("EIA rejected the API key (HTTP " + status + "): "
@@ -135,7 +189,7 @@ public class EiaClient {
                 + redact(uri) + ": " + lastFailure.getMessage(), lastFailure);
     }
 
-    URI buildUri(Route route, LocalDate start, int offset) {
+    URI buildUri(Route route, LocalDate start, LocalDate end, int offset) {
         // Brackets are percent-encoded because java.net.URI rejects raw [ ] in a query string.
         StringBuilder q = new StringBuilder()
                 .append("api_key=").append(config.apiKey())
@@ -157,19 +211,17 @@ public class EiaClient {
         if (start != null) {
             q.append("&start=").append(start);
         }
+        if (end != null) {
+            q.append("&end=").append(end);
+        }
         q.append("&offset=").append(offset).append("&length=").append(config.pageSize());
         String base = config.baseUrl().toString().replaceAll("/+$", "");
         return URI.create(base + "/nuclear-outages/" + route.apiPath() + "/data/?" + q);
     }
 
     private Page parse(Route route, String body) throws MalformedPayload {
-        JsonNode root;
-        try {
-            root = JSON.readTree(body);
-        } catch (IOException e) {
-            throw new MalformedPayload("unparseable JSON body: " + e.getMessage());
-        }
-        JsonNode response = root == null ? null : root.get("response");
+        JsonNode root = readTree(body);
+        JsonNode response = root.get("response");
         if (response == null || !response.has("data") || !response.get("data").isArray()
                 || !response.has("total")) {
             throw new MalformedPayload("body has no response.data / response.total");
@@ -195,6 +247,18 @@ public class EiaClient {
         List<JsonNode> rows = new ArrayList<>();
         response.get("data").forEach(rows::add);
         return new Page(total, rows);
+    }
+
+    private static JsonNode readTree(String body) throws MalformedPayload {
+        try {
+            JsonNode root = JSON.readTree(body);
+            if (root == null || !root.isObject()) {
+                throw new MalformedPayload("body is not a JSON object");
+            }
+            return root;
+        } catch (IOException e) {
+            throw new MalformedPayload("unparseable JSON body: " + e.getMessage());
+        }
     }
 
     private Duration backoff(int attempt) {

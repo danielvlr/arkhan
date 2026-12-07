@@ -133,13 +133,83 @@ class EiaClientTest {
     }
 
     @Test
-    void emptyPageBeforeTotalIsAnError() {
+    void totalLargerThanTheRowsDeliveredIsToleratedAndReported() {
+        // What the facility route really does: total counts generator rows, so it is never reached.
         stub.enqueue(Reply.ok(fixture("facility_page1.json")),
                 Reply.ok("{\"response\":{\"total\":\"5\",\"data\":[]}}"));
+        List<JsonNode> rows = new ArrayList<>();
+
+        EiaClient.Fetched fetched = client.fetchAll(Route.FACILITY, null, null, rows::addAll);
+
+        assertThat(fetched).isEqualTo(new EiaClient.Fetched(2, 5));
+        assertThat(rows).hasSize(2);
+    }
+
+    @Test
+    void shortLastPageWithWrongTotalIsConfirmedByAnEmptyProbe() {
+        stub.enqueue(Reply.ok(fixture("facility_page3.json")), // 1 row, page size 2, total says 5
+                Reply.ok("{\"response\":{\"total\":\"5\",\"data\":[]}}"));
+
+        EiaClient.Fetched fetched = client.fetchAll(Route.FACILITY, null, null, page -> { });
+
+        assertThat(fetched).isEqualTo(new EiaClient.Fetched(1, 5));
+        assertThat(stub.requests()).hasSize(2);
+        assertThat(stub.requests().get(1)).contains("offset=1&length=2");
+    }
+
+    @Test
+    void shortPageFollowedByMoreRowsIsAnError() {
+        // A truncated page must not be mistaken for the end of the data.
+        stub.enqueue(Reply.ok(fixture("facility_page3.json")), Reply.ok(fixture("facility_page2.json")));
 
         assertThatThrownBy(() -> client.fetchAll(Route.FACILITY, null))
                 .isInstanceOf(EiaException.Inconsistent.class)
-                .hasMessageContaining("empty page");
+                .hasMessageContaining("more rows follow");
+    }
+
+    @Test
+    void endDateIsSentWhenGiven() {
+        stub.enqueue(Reply.ok("{\"response\":{\"total\":\"0\",\"data\":[]}}"));
+
+        client.fetchAll(Route.NATIONAL, LocalDate.parse("2024-01-01"), LocalDate.parse("2024-12-31"), page -> { });
+
+        assertThat(stub.requests().get(0)).contains("start=2024-01-01&end=2024-12-31");
+    }
+
+    @Test
+    void readsPeriodRangeColumnsAndFacetsFromRecordedMetadata() {
+        stub.enqueue(Reply.ok(fixture("recorded/generator_metadata.json")));
+
+        EiaClient.RouteMetadata metadata = client.fetchMetadata(Route.GENERATOR);
+
+        assertThat(stub.requests().get(0)).startsWith("/v2/nuclear-outages/generator-nuclear-outages/?api_key=");
+        assertThat(metadata.startPeriod()).isEqualTo(LocalDate.parse("2007-01-01"));
+        assertThat(metadata.endPeriod()).isAfterOrEqualTo(LocalDate.parse("2026-12-01"));
+        assertThat(metadata.dataColumns()).containsExactly("capacity", "outage", "percentOutage");
+        assertThat(metadata.facets()).containsExactly("facility", "generator");
+    }
+
+    @Test
+    void recordedDayParsesAndValidatesOnEveryRoute() {
+        // Real responses for 2024-03-01. The facility one reports total=93 (the generator count)
+        // while carrying 54 rows, which is why pagination cannot rely on total.
+        java.util.Map<Route, int[]> expected = java.util.Map.of(Route.NATIONAL, new int[] {1, 1},
+                Route.FACILITY, new int[] {54, 93}, Route.GENERATOR, new int[] {93, 93});
+        EiaClient bigPages = new EiaClient(stub.config(Path.of("unused"), 5000), sleeps::add);
+        expected.forEach((route, counts) -> {
+            String file = "recorded/" + (route == Route.NATIONAL ? "us" : route.datasetName()) + "_2024-03-01.json";
+            stub.enqueue(Reply.ok(fixture(file)));
+            if (counts[0] != counts[1]) {
+                // the client will probe past the short page to confirm it really was the last one
+                stub.enqueue(Reply.ok("{\"response\":{\"total\":\"93\",\"data\":[]}}"));
+            }
+            List<JsonNode> rows = new ArrayList<>();
+
+            EiaClient.Fetched fetched = bigPages.fetchAll(route, null, null, rows::addAll);
+
+            assertThat(fetched).as(route.name()).isEqualTo(new EiaClient.Fetched(counts[0], counts[1]));
+            assertThat(rows).as(route.name()).allMatch(r -> RowValidator.validate(route, r).valid());
+        });
     }
 
     @Test

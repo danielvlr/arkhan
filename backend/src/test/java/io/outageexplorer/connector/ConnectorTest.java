@@ -32,6 +32,7 @@ class ConnectorTest {
     private StubEia stub;
     private final Map<Route, List<String>> source = new EnumMap<>(Route.class);
     private final Map<Route, Integer> forcedStatus = new EnumMap<>(Route.class);
+    private List<String> metadataColumns = List.of("capacity", "outage", "percentOutage");
     private ParquetStore store;
 
     @BeforeEach
@@ -82,15 +83,30 @@ class ConnectorTest {
         if (forcedStatus.containsKey(route)) {
             return Reply.status(forcedStatus.get(route), "{\"error\":\"forced failure\"}");
         }
+        if (!uri.contains("/data/")) {
+            return Reply.ok(metadata(route));
+        }
         String start = param(uri, "start");
+        String end = param(uri, "end");
         List<String> matching = source.get(route).stream()
-                .filter(r -> start == null || r.substring(11, 21).compareTo(start) >= 0).toList();
+                .filter(r -> start == null || r.substring(11, 21).compareTo(start) >= 0)
+                .filter(r -> end == null || r.substring(11, 21).compareTo(end) <= 0).toList();
         int offset = Integer.parseInt(param(uri, "offset"));
         int length = Integer.parseInt(param(uri, "length"));
         List<String> page = matching.subList(Math.min(offset, matching.size()),
                 Math.min(offset + length, matching.size()));
         return Reply.ok("{\"response\":{\"total\":\"" + matching.size() + "\",\"data\":[" + String.join(",", page)
                 + "]}}");
+    }
+
+    private String metadata(Route route) {
+        List<String> days = source.get(route).stream().map(r -> r.substring(11, 21)).sorted().toList();
+        String facets = route == Route.NATIONAL ? "" : route == Route.FACILITY ? "{\"id\":\"facility\"}"
+                : "{\"id\":\"facility\"},{\"id\":\"generator\"}";
+        String columns = metadataColumns.stream().map(c -> "\"" + c + "\":{\"units\":\"megawatts\"}")
+                .collect(java.util.stream.Collectors.joining(","));
+        return "{\"response\":{\"facets\":[" + facets + "],\"data\":{" + columns + "},\"startPeriod\":\""
+                + days.get(0) + "\",\"endPeriod\":\"" + days.get(days.size() - 1) + "\"}}";
     }
 
     private static String param(String uri, String name) {
@@ -170,8 +186,9 @@ class ConnectorTest {
         RunReport report = connector(0.01).run(Connector.Mode.INCREMENTAL);
 
         assertThat(report.status()).isEqualTo(Status.SUCCESS);
-        assertThat(route(report, Route.NATIONAL).requestedStart()).isNull();
-        assertThat(stub.requests()).noneMatch(u -> u.contains("start="));
+        // nothing stored, so it starts at the first period the route's metadata advertises
+        assertThat(route(report, Route.NATIONAL).requestedStart()).isEqualTo(LocalDate.parse("2024-01-01"));
+        assertThat(store.count(Route.GENERATOR)).isEqualTo(9);
     }
 
     @Test
@@ -183,7 +200,7 @@ class ConnectorTest {
         RunReport report = connector(0.01).run(Connector.Mode.FULL);
 
         assertThat(report.status()).isEqualTo(Status.FAILED);
-        assertThat(stub.requests()).hasSize(1); // no point asking the other two routes
+        assertThat(stub.requests()).hasSize(1); // the metadata call fails; no point asking the other routes
         assertThat(report.routes()).allMatch(r -> !r.ok());
         assertThat(report.routes().get(0).error()).contains("403");
         assertThat(report.routes().get(1).error()).startsWith("skipped:");
@@ -221,7 +238,7 @@ class ConnectorTest {
         assertThat(facility.ok()).isFalse();
         assertThat(facility.error()).contains("1 of 8 rows rejected", "invalid_capacity");
         assertThat(store.count(Route.FACILITY)).isEqualTo(6); // the good 2024-01-04 row was not stored either
-        Path quarantine = dataDir.resolve("rejected/facility/" + report.runId() + ".jsonl");
+        Path quarantine = dataDir.resolve("rejected/facility/" + report.runId() + "_2024-01-01.jsonl");
         assertThat(Files.readString(quarantine)).contains("\"reason\":\"invalid_capacity\"", "\"facility\":\"46\"");
     }
 
@@ -258,5 +275,55 @@ class ConnectorTest {
 
         assertThat(route(report, Route.GENERATOR).outageAboveCapacity()).isEqualTo(1);
         assertThat(store.count(Route.GENERATOR)).isEqualTo(10);
+    }
+
+    @Test
+    void historyIsExtractedAndMergedInCalendarYearWindows() {
+        source.get(Route.NATIONAL).add(0, row("2022-12-31", null, null, "3400", "0"));
+        source.get(Route.NATIONAL).add(1, row("2023-06-15", null, null, "3400", "100"));
+
+        RunReport report = connector(0.01).run(Connector.Mode.FULL);
+
+        assertThat(route(report, Route.NATIONAL).fetched()).isEqualTo(5);
+        assertThat(store.count(Route.NATIONAL)).isEqualTo(5);
+        assertThat(stub.requests()).filteredOn(u -> u.contains("us-nuclear-outages/data"))
+                .anyMatch(u -> u.contains("start=2022-12-31&end=2022-12-31"))
+                .anyMatch(u -> u.contains("start=2023-01-01&end=2023-12-31"))
+                .anyMatch(u -> u.contains("start=2024-01-01&end=2024-01-03"));
+    }
+
+    @Test
+    void aFailingWindowKeepsEarlierWindowsAndSaysSo() {
+        source.get(Route.NATIONAL).add(0, row("2023-06-15", null, null, "3400", "100"));
+        source.get(Route.NATIONAL).add(row("2024-01-04", null, null, null, "0")); // bad row in the 2024 window
+
+        RunReport report = connector(0.01).run(Connector.Mode.FULL);
+
+        RouteReport national = route(report, Route.NATIONAL);
+        assertThat(national.ok()).isFalse();
+        assertThat(national.error()).contains("window 2024-01-01..2024-01-04", "1 earlier windows were stored");
+        assertThat(store.count(Route.NATIONAL)).isEqualTo(1);
+        assertThat(national.rowsAfter()).isEqualTo(1);
+    }
+
+    @Test
+    void fromAndToOverrideTheExtractionRange() {
+        RunReport report = connector(0.01).run(Connector.Mode.FULL, LocalDate.parse("2024-01-02"),
+                LocalDate.parse("2024-01-02"));
+
+        assertThat(report.status()).isEqualTo(Status.SUCCESS);
+        assertThat(store.count(Route.GENERATOR)).isEqualTo(3);
+        assertThat(route(report, Route.GENERATOR).requestedEnd()).isEqualTo(LocalDate.parse("2024-01-02"));
+    }
+
+    @Test
+    void routeFailsBeforeReadingDataWhenMetadataDropsAColumnWeNeed() {
+        metadataColumns = List.of("capacity", "percentOutage");
+
+        RunReport report = connector(0.01).run(Connector.Mode.FULL);
+
+        assertThat(report.status()).isEqualTo(Status.FAILED);
+        assertThat(route(report, Route.NATIONAL).error()).contains("data column outage", "schema changed");
+        assertThat(stub.requests()).noneMatch(u -> u.contains("/data/"));
     }
 }

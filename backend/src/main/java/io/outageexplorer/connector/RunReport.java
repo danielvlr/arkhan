@@ -21,12 +21,18 @@ public record RunReport(
         FAILED
     }
 
+    /**
+     * {@code reportedTotal} is what the API's {@code response.total} claimed, summed over windows;
+     * {@code fetched} is what it actually delivered. They differ on the facility route.
+     */
     public record RouteReport(
             String dataset,
             boolean ok,
             String error,
             LocalDate requestedStart,
+            LocalDate requestedEnd,
             long fetched,
+            long reportedTotal,
             long valid,
             long rejected,
             Map<String, Long> rejectReasons,
@@ -37,12 +43,5 @@ public record RunReport(
             long inserted,
             long updated,
             long rowsAfter,
-            LocalDate watermark) {
-
-        static RouteReport failed(Route route, LocalDate requestedStart, String error, long rowsStored,
-                LocalDate watermark) {
-            return new RouteReport(route.datasetName(), false, error, requestedStart, 0, 0, 0, Map.of(), 0, 0, 0,
-                    rowsStored, 0, 0, rowsStored, watermark);
-        }
-    }
+            LocalDate watermark) {}
 }
