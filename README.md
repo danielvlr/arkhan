@@ -236,7 +236,7 @@ generator 718,172.
 | Situation | What happens | Stored data |
 |---|---|---|
 | `EIA_API_KEY` missing | Nothing is requested. Exit code 3. | untouched |
-| Kafka not reachable | The run fails within a few seconds, before any call to EIA, and says where it looked. Exit code 6. | untouched |
+| Kafka not reachable | The run fails after about 15 seconds of trying, before any call to EIA, and says where it looked. Exit code 6. | untouched |
 | Key rejected (401/403) | Run aborts on the first request; remaining routes are marked skipped. Not retried. Exit code 1. | untouched |
 | Network error, timeout, 429, 5xx, truncated body | Retried up to `EIA_MAX_ATTEMPTS` (default 5) with backoff. If it still fails, that window fails and the route is reported as failed; other windows and routes continue. Exit code 2 (partial) or 1 (all failed). | windows that completed are stored |
 | Other 4xx (we sent a bad request) | Window fails immediately, not retried. | other windows stored |
@@ -451,8 +451,10 @@ follow the same filters, and the three years the plant was not listed stay empty
 
 - A route with a failed window is left with a hole (that year) until the next run. The run
   record says so (`PARTIAL`, with the failing window), but nothing rolls back the rest.
-- Ingestion needs a Kafka broker. Every run spends about two seconds creating its consumers
-  and waiting for Kafka to assign partitions before the first request to EIA.
+- Ingestion needs a Kafka broker, and the pipeline has a fixed cost per run: creating topics
+  and consumers and waiting for partitions to be assigned. Measured on the development
+  machine against the real EIA API, the daily incremental refresh went from about 8 seconds
+  (thread pool) to about 30 seconds (topics).
 - A run lives in one process. If that process dies the run is gone; running again is safe, but
   nothing resumes it.
 - Rows deleted upstream are not deleted locally.

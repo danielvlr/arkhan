@@ -90,6 +90,11 @@ Working log. Daniel: review and complete before submitting.
 17. **A Grafana panel that painted large numbers red.** Row counts were coloured by the default
     thresholds, so the biggest dataset looked like an alarm. Seen in the screenshot.
 
+18. **An overhead figure taken from the wrong place.** The first draft of the documents said
+    the topics cost "about two seconds per run", a number read off tests that use an in-JVM
+    broker. Run against the real API with a broker in another process, the daily refresh took
+    about 30 seconds where the thread pool took 8. The documents now carry the measured figure.
+
 ## Verification beyond "it ran"
 
 - 258 backend tests and 25 web tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
@@ -138,8 +143,12 @@ Working log. Daniel: review and complete before submitting.
   really go through topics), including a run with messages left behind by a "dead" run, an
   unreachable broker, and a test that only passes if three workers are fetching at once. On a
   real broker in Docker, a full load against a stand-in for the EIA API ran 9 windows with 4
-  workers and left both consumer groups at lag 0. A load from the real EIA API through Kafka
-  was not run (the sandbox with Docker cannot reach EIA; the machine that can has no Docker).
+  workers and left both consumer groups at lag 0. From the real EIA
+  API through a broker (the in-JVM one, started as a separate process): 2025-01-01 onwards,
+  6 windows, 66,819 generator rows, SUCCESS; an immediate re-run inserted and updated nothing.
+  A full-history load through Kafka was cut off by a time limit at 54 of 60 windows stored and
+  has not been run to completion. The real EIA API has not been reached from inside the Docker
+  stack (the sandbox that has Docker cannot reach EIA).
 - Monitoring: on the running stack, the Prometheus target was up with the scrape token, all ten
   rules loaded and healthy (`promtool`), both Alertmanager configurations passed `amtool`, and
   a refresh made to fail raised `RefreshFailed` in Prometheus and in Alertmanager. Delivery to

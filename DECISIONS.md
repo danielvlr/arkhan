@@ -181,10 +181,14 @@ For each question the brief leaves open: the choice, one alternative rejected, a
   they would not have to live in the same process. A single transport, rather than an optional
   one, means one code path to test and reason about.
 - **What it costs, stated plainly:** at today's volume (about 240 requests, 1.2 million rows)
-  the thread pool was sufficient, and it finished a full load in comparable time. The topics
-  add a broker that must be running, about two seconds per run to form the consumer group, and
-  failure modes that did not exist before (rebalances, redelivery). They are a bet on growth
-  and on separating the stages, not a fix for a measured bottleneck.
+  the thread pool was sufficient, and it was faster. Measured against the real EIA API on the
+  development machine: the daily incremental refresh took about 8 seconds with the thread
+  pool and about 30 with the topics, most of the difference being fixed start-up cost (topics,
+  consumers, partition assignment); a full load with the topics had stored 54 of 60 windows
+  after two minutes, where the thread pool had finished in under two. The topics also add a
+  broker that must be running and failure modes that did not exist before (rebalances,
+  redelivery). They are a bet on growth and on separating the stages, not a fix for a measured
+  bottleneck.
 - **How correctness is kept:** at-least-once delivery with an idempotent sink. Offsets are
   committed after the work; rows are buffered by natural key and stored by upsert; a window is
   stored only if its batches add up to the count announced in its `DONE`; every message carries
