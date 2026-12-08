@@ -76,9 +76,23 @@ Working log. Daniel: review and complete before submitting.
     route unconditionally and died with a stack trace when a route had no files. Found while
     testing the container's `sql` command on a volume that held only the model.
 
+14. **Parallel workers that ran one at a time.** The first Kafka version passed its tests, but
+    a test written to prove concurrency (three EIA calls must be in flight together) failed.
+    Two separate causes. The test's stand-in EIA server was single-threaded, which had been
+    hiding the absence of real concurrency in every earlier test. And with default consumer
+    settings the first worker took all the partitions and blocked the rest. See DECISIONS 14.
+15. **A worker killed by a routine event.** `commitSync` throws while a consumer group is
+    rebalancing. The first version let that exception end the worker and abort the run. It
+    showed up as an occasional FAILED run in the test log, not as a test failure every time.
+16. **Lines drawn across missing months.** The dashboard put back missing days only at daily
+    grain. Selecting Palisades over the whole history drew a straight line across the three
+    years it was not listed. Seen in the screenshot; gaps are now kept at every grain.
+17. **A Grafana panel that painted large numbers red.** Row counts were coloured by the default
+    thresholds, so the biggest dataset looked like an alarm. Seen in the screenshot.
+
 ## Verification beyond "it ran"
 
-- 248 backend tests and 14 web component tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
+- 258 backend tests and 25 web tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
   truncated body, wrong totals), validation rules, merge idempotency, failures leaving stored
   data untouched, windowed end-to-end runs, recorded real responses.
 - Full load against the live API: 7,280 / 440,154 / 718,172 rows, zero rejected.
@@ -120,6 +134,19 @@ Working log. Daniel: review and complete before submitting.
   pulled from a mirror because Docker Hub rate-limited the sandbox; the committed files do
   not have those lines and were not built byte-for-byte as committed. And a real load from EIA
   was not possible from inside a container there, for the same proxy reason.
+- Kafka pipeline: the connector tests run against an in-JVM broker (requests and results
+  really go through topics), including a run with messages left behind by a "dead" run, an
+  unreachable broker, and a test that only passes if three workers are fetching at once. On a
+  real broker in Docker, a full load against a stand-in for the EIA API ran 9 windows with 4
+  workers and left both consumer groups at lag 0. A load from the real EIA API through Kafka
+  was not run (the sandbox with Docker cannot reach EIA; the machine that can has no Docker).
+- Monitoring: on the running stack, the Prometheus target was up with the scrape token, all ten
+  rules loaded and healthy (`promtool`), both Alertmanager configurations passed `amtool`, and
+  a refresh made to fail raised `RefreshFailed` in Prometheus and in Alertmanager. Delivery to
+  a webhook was not tested.
+- Dashboard: driven in a headless browser against the dockerised stack with the real data, as
+  Analyst (fleet, then one facility over the whole history) and as Viewer, with no console
+  errors; the screenshots in `docs/screenshots/` are from that run.
 - Searched the whole git history for the API key value: no occurrence.
 - Checked that the API key appears in no log and no run record (grep).
 - Not verified: running on Windows (developed in a Linux VM), and `npm install` / `npm run dev`

@@ -168,3 +168,53 @@ For each question the brief leaves open: the choice, one alternative rejected, a
   of 1.2 million rows, plus the Viewer's two small datasets; roles with the same access share
   a database) and a load at startup. I did not measure the footprint. Neither cost holds at a
   hundred times the volume, where the answer would be a sandbox with an allowlisted directory.
+
+## 13. Own decision: ingestion runs over Kafka topics
+
+- **Choice:** the connector publishes one request per (route, year) to a topic; a consumer
+  group of workers fetches from EIA in parallel and publishes results to a second topic; one
+  loader stores them. Kafka is required to ingest.
+- **Rejected:** the in-process thread pool this replaced (windows fetched by a pool, merged by
+  the calling thread), and a version where Kafka was optional with an in-memory fallback.
+- **Reason:** the topics put a durable, ordered hand-off between "fetch" and "store", so the two
+  can fail, be retried and be scaled separately: more workers is a configuration change, and
+  they would not have to live in the same process. A single transport, rather than an optional
+  one, means one code path to test and reason about.
+- **What it costs, stated plainly:** at today's volume (about 240 requests, 1.2 million rows)
+  the thread pool was sufficient, and it finished a full load in comparable time. The topics
+  add a broker that must be running, about two seconds per run to form the consumer group, and
+  failure modes that did not exist before (rebalances, redelivery). They are a bet on growth
+  and on separating the stages, not a fix for a measured bottleneck.
+- **How correctness is kept:** at-least-once delivery with an idempotent sink. Offsets are
+  committed after the work; rows are buffered by natural key and stored by upsert; a window is
+  stored only if its batches add up to the count announced in its `DONE`; every message carries
+  the run id, so leftovers of a dead run are ignored.
+
+## 14. Own decision: three things about Kafka consumers that are easy to get wrong
+
+- **Choice:** workers wait for their partition assignment before any request is published; the
+  group uses cooperative rebalancing with a 300 ms heartbeat; a commit refused during a
+  rebalance is ignored.
+- **Rejected:** the client defaults.
+- **Reason:** each came from a failure in testing. With defaults, the first worker to join was
+  given every partition and went straight into a slow EIA call; the others could not get
+  partitions until it polled again, so "parallel" extraction ran one window at a time. The
+  default (eager) rebalance stops every consumer while the group re-forms. And `commitSync`
+  throws during a rebalance, which killed the worker until the exception was treated as what
+  it is: the message will simply be delivered again.
+
+## 15. Own decision: monitor outcomes, and keep the metrics endpoint closed
+
+- **Choice:** metrics for three questions (is the data fresh and sound, is the refresh working,
+  how is the API used and refused), ten alert rules on them, and an in-app status banner.
+  `/actuator/prometheus` is opened only by a scrape token, under its own security rule.
+- **Rejected:** exposing the metrics endpoint unauthenticated on the API port, and alerting on
+  resource usage (CPU, memory) first.
+- **Reason:** the failures that matter in this product are silent ones: data that stopped
+  updating, a refresh that failed overnight, grains that stopped agreeing. None of them shows
+  up as an error to a user, so each has a gauge and an alert. Access denials and failed logins
+  are counted because the Viewer rule is the product's main promise and there is no login
+  lockout. The endpoint is closed because metric labels reveal usage, and because "internal"
+  endpoints published on a public port are a common way in.
+- **Limit:** thresholds are guesses until there is real traffic, and the status shown to a
+  Viewer deliberately omits data-quality findings, which name facilities.

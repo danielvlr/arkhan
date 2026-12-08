@@ -4,15 +4,19 @@ Explore and query U.S. nuclear outage data from the EIA Open Data API, instead o
 by hand into spreadsheets. Four parts: a data connector, a data model, a secure backend and a
 web app.
 
-![Fleet offline share view](docs/screenshots/insight.png)
+![Fleet dashboard](docs/screenshots/dashboard.png)
 
 ## Quick start
 
-Requirements: JDK 17+ and Node 20+ (developed with JDK 17 and Node 22). Maven comes from the
+The shortest path is Docker only: see "Or with Docker only" below.
+
+To run the code on the host: JDK 17+ and Node 20+ (developed with JDK 17 and Node 22), and a
+Kafka broker for the ingestion pipeline (the compose file provides one). Maven comes from the
 wrapper in `backend/`. A free EIA API key: https://www.eia.gov/opendata/register.php
 
 ```
 cp .env.example .env                 # put your key in EIA_API_KEY
+docker compose up -d kafka           # 0. the broker the loader publishes to (localhost:9092)
 
 cd backend
 ./mvnw -q compile exec:java          # 1. load the data and build the model (a few minutes the first time)
@@ -39,12 +43,23 @@ cp .env.example .env                 # put your key in EIA_API_KEY
 docker compose up --build            # then open http://localhost:3000
 ```
 
-Sign in as `admin` and press "Refresh data" for the first load. The API is also published on
-http://localhost:8080. Ports can be changed with `WEB_PORT` and `API_PORT`.
+Sign in as `admin` and press "Refresh data" for the first load.
+
+| URL | What |
+|---|---|
+| http://localhost:3000 | The web app |
+| http://localhost:8080 | The API |
+| http://localhost:3001 | Grafana, dashboard "Outage Explorer" (user `admin`, password `admin` unless `GRAFANA_ADMIN_PASSWORD` is set) |
+| http://localhost:9090 | Prometheus: metrics, alert rules and their state |
+| http://localhost:9093 | Alertmanager: alerts that are firing |
+| localhost:9092 | Kafka, for a backend run on the host |
+
+Ports can be changed with `WEB_PORT`, `API_PORT`, `GRAFANA_PORT`, `PROMETHEUS_PORT`,
+`ALERTMANAGER_PORT` and `KAFKA_PORT`.
 
 | Command | What it does |
 |---|---|
-| `docker compose up --build` | Builds and starts the API and the web app. |
+| `docker compose up --build` | Builds and starts everything: Kafka, the API, the web app and the monitoring stack. |
 | `docker compose run --rm api load --full` | Runs the loader from the command line. Restart the API afterwards (`docker compose restart api`) so it reloads the data; a refresh from the UI does that by itself. |
 | `docker compose run --rm api sql "SELECT * FROM dq_issues LIMIT 5"` | Runs SQL against the stored data. |
 | `docker compose run --rm -v ./findings:/findings:ro api sql /findings/02_anomalies.sql` | Re-runs a findings file. |
@@ -57,9 +72,12 @@ What is in the containers:
 |---|---|---|
 | `outage-explorer-api` | `maven:3.9-eclipse-temurin-17`, then `eclipse-temurin:17-jre-jammy` | JRE 17 and the application jar (DuckDB is a library inside it), running as a non-root user. |
 | `outage-explorer-web` | `node:22-alpine`, then `nginx:1.28-alpine` | nginx with the built static files; forwards `/api` to the API container. |
+| `apache/kafka:3.9.1` | as published | One broker in KRaft mode (no ZooKeeper). Holds the two ingestion topics; nothing is persisted. |
+| `prom/prometheus:v3.5.0` | as published | Scrapes the API's metrics and evaluates `monitoring/prometheus/alerts.yml`. |
+| `prom/alertmanager:v0.28.1` | as published | Groups firing alerts; forwards them to `ALERT_WEBHOOK_URL` if set. |
+| `grafana/grafana:12.1.1` | as published | One provisioned dashboard over Prometheus. |
 
-There is no database or other server to run: data is Parquet files on the `outage-data`
-volume.
+There is no database server: data is Parquet files on the `outage-data` volume.
 
 ### Test users
 
@@ -75,16 +93,25 @@ token signing key with `AUTH_TOKEN_SECRET` (see `.env.example`).
 ### Tests
 
 ```
-cd backend && ./mvnw test            # 248 tests: connector, model, API and authorization
-cd web && npm test                   # 14 component tests
+cd backend && ./mvnw test            # 258 tests: connector (with an in-JVM Kafka broker), model, API, authorization
+cd web && npm test                   # 25 tests: components and the dashboard's query logic
 ```
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    EIA[EIA API v2<br/>3 nuclear-outage routes] -->|paginated, retried,<br/>validated| CONN[Connector]
-    CONN -->|upsert by natural key| RAW[(data/raw<br/>Parquet by year)]
+    EIA[EIA API v2<br/>3 nuclear-outage routes]
+    subgraph Ingestion [Ingestion pipeline]
+        CONN[Connector<br/>plans windows] -->|one request per route and year| REQ[[topic: extract.requests]]
+        REQ --> W1[Extract worker]
+        REQ --> W2[Extract worker]
+        REQ --> W3[... N workers]
+        W1 & W2 & W3 -->|validated rows in batches,<br/>then DONE or FAILED| RES[[topic: extract.results]]
+        RES --> LOAD[Loader<br/>single writer]
+    end
+    EIA -.->|paginated, retried| W1 & W2 & W3
+    LOAD -->|upsert by natural key| RAW[(data/raw<br/>Parquet by year)]
     RAW -->|8 SELECTs, full rebuild| MODEL[(data/model<br/>Parquet)]
     MODEL -->|loaded into memory| SBX[Per-role DuckDB sandboxes<br/>external access off]
     subgraph Backend [Spring Boot service]
@@ -93,21 +120,29 @@ flowchart LR
         POL --> PRE[Data preview]
         POL --> SQL[Read-only SQL<br/>parse, check tables, run]
         POL --> REF[Refresh job]
-        CAT --> SBX
-        PRE --> SBX
-        SQL --> SBX
+        CAT & PRE & SQL --> SBX
+        MET[Metrics + status]
     end
     REF --> CONN
     WEB[React web app] -->|/api, bearer token| AUTH
+    PROM[Prometheus] -->|scrape with token| MET
+    PROM -->|alert rules| AM[Alertmanager]
+    GRAF[Grafana] --> PROM
 ```
 
-- **One process.** The connector and the model builder are plain Java classes with their own
-  command-line entry points; the service calls the same classes when an Admin refreshes.
+- **One application process.** The connector, the workers, the loader and the model builder are
+  plain Java classes with their own command-line entry points; the service runs the same
+  classes when an Admin refreshes.
+- **Topics carry the ingestion work.** Fetching from EIA is done by parallel workers reading a
+  Kafka topic; storing is done by one loader reading another. Delivery is at-least-once and
+  the store is an upsert, so a message delivered twice changes nothing.
 - **Storage is files.** Raw and model data are Parquet on disk. There is no database server.
   DuckDB is embedded: it writes the Parquet, runs the model SQL and answers queries.
 - **The model is derived.** It is rebuilt from raw after every load and can always be deleted.
 - **Queries never touch the files.** The service copies the model into memory at startup and
   after each refresh, one sealed database per set of readable datasets.
+- **The service reports on itself.** Metrics for data freshness, refresh outcome and API use;
+  alert rules on them; a dashboard; and a status banner inside the app.
 
 ## Assumptions
 
@@ -167,8 +202,15 @@ generator 718,172.
 - **Metadata first**: the route's metadata endpoint gives the available period range and is
   checked for the columns and facets the connector depends on. If one is gone, the route fails
   before any data is read.
-- **Windows**: history is split into calendar-year windows, fetched in parallel
-  (`EIA_PARALLELISM`, default 4) and merged one at a time, in order.
+- **Windows over Kafka topics**: history is split into calendar-year windows. The connector
+  publishes one request per (route, window) to `outage.extract.requests`. `EIA_PARALLELISM`
+  workers (default 4) in one consumer group fetch windows in parallel, across all three routes
+  at once, and publish the validated rows in batches, then a `DONE` or `FAILED`, to
+  `outage.extract.results`. A single loader stores each window when its `DONE` arrives.
+- **At-least-once, idempotent**: offsets are committed only after the work for a message is
+  finished, so a message can be delivered twice but never lost. Rows are buffered by natural
+  key and stored with an upsert, so a second delivery changes nothing. Every message carries
+  the run id; whatever a run that died left on a topic is ignored by the next one.
 - **Partitioning by year**: a merge rewrites the file it touches. The daily refresh brings only
   the last few weeks, so it rewrites one year (two in January) instead of the whole history,
   and a query filtered by date can skip the other years. Monthly partitions were rejected:
@@ -194,13 +236,16 @@ generator 718,172.
 | Situation | What happens | Stored data |
 |---|---|---|
 | `EIA_API_KEY` missing | Nothing is requested. Exit code 3. | untouched |
+| Kafka not reachable | The run fails within a few seconds, before any call to EIA, and says where it looked. Exit code 6. | untouched |
 | Key rejected (401/403) | Run aborts on the first request; remaining routes are marked skipped. Not retried. Exit code 1. | untouched |
-| Network error, timeout, 429, 5xx, truncated body | Retried up to `EIA_MAX_ATTEMPTS` (default 5) with backoff. If it still fails, that route fails at that window; other routes continue. Exit code 2 (partial) or 1 (all failed). | windows merged before the failure are kept |
-| Other 4xx (we sent a bad request) | Route fails immediately, not retried. | earlier windows kept |
-| A short page that is not the last one, or `total` changing while paging | Window fails: a short read is never stored as if it were complete. | earlier windows kept |
+| Network error, timeout, 429, 5xx, truncated body | Retried up to `EIA_MAX_ATTEMPTS` (default 5) with backoff. If it still fails, that window fails and the route is reported as failed; other windows and routes continue. Exit code 2 (partial) or 1 (all failed). | windows that completed are stored |
+| Other 4xx (we sent a bad request) | Window fails immediately, not retried. | other windows stored |
+| A short page that is not the last one, or `total` changing while paging | Window fails: a short read is never stored as if it were complete. | other windows stored |
+| Batches of a window do not add up to the count in its `DONE` | Window fails: an incomplete window is never stored. | other windows stored |
+| The run does not finish within `EIA_RUN_TIMEOUT_S` (default 30 minutes) | Pending windows are reported as timed out. | completed windows stored |
 | Metadata no longer lists a column or facet we need | Route fails before reading data. | untouched |
 | Some rows invalid, at most `EIA_MAX_REJECT_RATIO` (default 1%) | Invalid rows go to `data/rejected/`, valid rows are loaded, counts are reported. | updated |
-| More than `EIA_MAX_REJECT_RATIO` of a window invalid | That window is not stored and the route fails. | earlier windows kept |
+| More than `EIA_MAX_REJECT_RATIO` of a window invalid | That window is not stored and the route fails. | other windows stored |
 | Same key twice in one extract | Last occurrence wins; counted as `duplicateKeys`. | updated |
 | Crash while writing | The new file is written beside the old one and renamed over it only when complete. | previous file intact |
 | Two runs at once | The second exits with code 4 (file lock on `data/_meta/run.lock`). | untouched |
@@ -255,7 +300,9 @@ All endpoints except login and health need `Authorization: Bearer <token>`.
 | `POST /api/query` | per dataset referenced | `{sql}` to `{columns, rows, rowCount, truncated, elapsedMs, datasets}`. |
 | `POST /api/refresh` | Admin | `{mode: "incremental" or "full"}`. Answers 202 with a job. |
 | `GET /api/refresh/{id}`, `GET /api/refresh` | Admin | Job status; recent jobs. |
+| `GET /api/status` | any user | How recent the data is, and the alerts this role should see. |
 | `GET /actuator/health` | anyone | `{"status":"UP"}`. |
+| `GET /actuator/prometheus` | scrape token | Metrics, for Prometheus. |
 
 Errors always have the same shape: `{"error": {"code": "...", "message": "..."}}`.
 
@@ -307,6 +354,52 @@ curl -s localhost:8080/api/query -H "Authorization: Bearer $TOKEN" -H 'Content-T
 - The whole model is held in memory (one full copy, plus the Viewer's two small datasets).
   Fine for 1.2 million rows; the footprint was not measured.
 
+## Monitoring and alerts
+
+![Grafana dashboard](docs/screenshots/grafana.png)
+
+**Metrics.** The API publishes them at `/actuator/prometheus`, defined in one class
+(`AppMetrics`). The endpoint only answers a request carrying the scrape token (`METRICS_TOKEN`);
+a user's login token does not open it, and with no token configured it is closed.
+
+| Question | Metrics |
+|---|---|
+| Is the data fresh and sound? | `outage_data_latest_period_timestamp_seconds`, `outage_dataset_rows`, `outage_dq_findings{check,severity}` |
+| Is the refresh working? | `outage_refresh_last_succeeded`, `outage_refresh_runs_total{status}`, `outage_refresh_duration_seconds`, `outage_refresh_last_rows_rejected`, `outage_refresh_last_routes_failed` |
+| How is the API used and refused? | `outage_query_duration_seconds{role,outcome}`, `outage_access_denied_total{role,capability}`, `outage_logins_total{outcome}`, plus Spring Boot's `http_server_requests_*` and JVM metrics |
+
+**Alerts.** `monitoring/prometheus/alerts.yml`:
+
+| Alert | Fires when | Severity |
+|---|---|---|
+| `ApiDown` | Prometheus cannot scrape the API for 1 minute | critical |
+| `ApiServerErrors` | sustained 5xx responses | warning |
+| `SlowQueries` | 95% of SQL requests take over 5 s for 10 minutes | warning |
+| `NoDataLoaded` | the service has had no data for 10 minutes | critical |
+| `DataStale` | the latest day in the data is more than 3 days old | warning |
+| `RefreshFailed` | the last refresh failed or was partial | critical |
+| `RowsRejected` | the last refresh rejected rows | warning |
+| `DataQualityErrors` | any `error` finding in `dq_issues` (grains disagree, impossible value) | critical |
+| `LoginFailuresBurst` | more than 10 failed logins in 5 minutes | warning |
+| `AccessDeniedBurst` | one role is refused more than 20 times in 5 minutes | warning |
+
+**Where alerts go.** By default they are visible in Alertmanager (port 9093), Prometheus (port
+9090) and the Grafana dashboard, and are not sent anywhere. Set `ALERT_WEBHOOK_URL` in `.env`
+and Alertmanager also POSTs each alert, and its resolution, to that URL.
+
+**Inside the app.** `GET /api/status` feeds a banner at the top of every page: everyone is told
+when the data is stale or missing; a failed refresh is reported to roles that may refresh; and
+data-quality errors to roles cleared for detail data.
+
+### Known limitations (monitoring)
+
+- `RefreshFailed` and the refresh metrics reset when the API restarts: they describe refreshes
+  run by the current process. The durable record is `data/_meta/runs.jsonl`.
+- No metrics from Kafka itself (broker health, consumer lag).
+- Alert thresholds are first guesses; none has been tuned against real traffic.
+- The webhook payload is Alertmanager's own format. Slack or Teams need a relay or a receiver
+  of their own type added to `monitoring/alertmanager/webhook.yml`.
+
 ## Part 4: Web application
 
 `web/` is a React + Vite + TypeScript app with no UI or chart library. In development the Vite
@@ -318,11 +411,15 @@ server forwards `/api` to the backend, so the browser sees one origin.
 | Datasets (sidebar) | Lists exactly what the backend returns for the signed-in user. |
 | Dataset | Description, columns with types, filters by date and facility, table paginated by the backend. |
 | SQL | Runs one statement, shows rows or the backend's error, warns when the result was cut. History and CSV export. |
-| Fleet offline share | The US-08 metric: latest value, trend chart (12 months daily, 5 years weekly, all history monthly), caveats. |
+| Dashboard | The US-08 metric and its context: tiles, four line charts and a ranking, all driven by one filter bar (date range, granularity, facility). |
 | Refresh data (Admin) | Starts a refresh, polls the job, shows the outcome per route. |
 
 Every screen distinguishes loading, empty, error and "not allowed".
 
+The dashboard with one facility selected and the whole history: every chart and the ranking
+follow the same filters, and the three years the plant was not listed stay empty.
+
+![Dashboard filtered to one facility](docs/screenshots/dashboard-facility.png)
 ![Dataset table](docs/screenshots/dataset.png)
 ![SQL box](docs/screenshots/sql.png)
 ![Viewer opening a detail dataset by URL](docs/screenshots/viewer-not-allowed.png)
@@ -337,7 +434,9 @@ Every screen distinguishes loading, empty, error and "not allowed".
 - No SQL autocomplete; dataset names can be inserted from chips above the editor.
 - Light theme only. Keyboard and screen-reader basics are covered (labels, roles, focus
   outlines, a table alternative to the chart) but no accessibility audit was run.
-- The facility filter takes an id, not a name.
+- The dataset table's facility filter takes an id, not a name (the dashboard's takes a name).
+- A chart cannot have more points than the backend's row limit (1,000), so the finest
+  granularities are disabled for long ranges.
 
 ### Known limitations (Part 2)
 
@@ -350,8 +449,12 @@ Every screen distinguishes loading, empty, error and "not allowed".
 
 ### Known limitations (Part 1)
 
-- A route that fails midway is left covering fewer years than the others until the next run.
-  The run record says so (`PARTIAL`, with the failing window), but nothing rolls it back.
+- A route with a failed window is left with a hole (that year) until the next run. The run
+  record says so (`PARTIAL`, with the failing window), but nothing rolls back the rest.
+- Ingestion needs a Kafka broker. Every run spends about two seconds creating its consumers
+  and waiting for Kafka to assign partitions before the first request to EIA.
+- A run lives in one process. If that process dies the run is gone; running again is safe, but
+  nothing resumes it.
 - Rows deleted upstream are not deleted locally.
 - Pagination tests use small synthetic pages; one real day per route and the three metadata
   responses are recorded from the live API (`backend/src/test/resources/eia/recorded/`).

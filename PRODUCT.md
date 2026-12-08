@@ -21,6 +21,9 @@ hand. They want to trust a number before they repeat it.
 
 ## UX decisions
 
+- **One filter bar drives every chart.** Range, granularity and facility are a single state;
+  the line charts come from one query and share a crosshair, so the user never has to wonder
+  whether two charts are showing the same thing.
 - **The metric is the home page.** It is the one thing all three personas can read, and the
   answer to "what is happening in the fleet today".
 - **The sidebar lists only what you can open.** A Viewer sees two datasets and no hint that
@@ -40,6 +43,7 @@ hand. They want to trust a number before they repeat it.
 - SQL autocomplete, saved queries, sharing a query by link.
 - Facility names in filters and in the generator table (ids only; names are one join away in
   SQL).
+- Comparing two facilities, or two periods, side by side on the dashboard.
 - A view of the data-quality findings and the reconciliation, which today are datasets you
   browse like any other.
 - Dark theme, mobile layout beyond "does not break".
@@ -50,7 +54,7 @@ hand. They want to trust a number before they repeat it.
 
 1. **A data-quality page.** The checks already run on every refresh; an Analyst should see
    "what changed since yesterday" without writing SQL.
-2. **Facility drill-down from the chart**: click a day, see which units were offline.
+2. **Drill-down from the chart**: click a day, see which units were offline.
 3. **Annotations on the chart** for the events that move the number without anything
    happening (delistings, the two seasonal rating changes).
 4. **History of revisions**, so that a refresh that changes a past value shows the before and
