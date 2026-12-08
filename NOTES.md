@@ -72,6 +72,10 @@ Working log. Daniel: review and complete before submitting.
     fake was untouched. Neither showed in the working tree, where all 248 tests passed every
     time.
 
+13. **A command-line tool that assumed data was there.** `SqlCli` created a view for each raw
+    route unconditionally and died with a stack trace when a route had no files. Found while
+    testing the container's `sql` command on a volume that held only the model.
+
 ## Verification beyond "it ran"
 
 - 248 backend tests and 14 web component tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
@@ -105,6 +109,17 @@ Working log. Daniel: review and complete before submitting.
 - Fresh clone into an empty directory, then the README from the top: backend tests through the
   Maven wrapper (248 pass), the loader (a short date range, to check paths and `.env` lookup),
   `npm install`, web tests (14 pass) and the production build.
+- Containers: both images were built with Docker, the stack was started with
+  `docker compose up`, and checked: health-gated start order, the web app and client-side
+  routes served by nginx, `/api` forwarded, security headers present, the process running as
+  a non-root user, the `load` / `model` / `sql` commands of the entrypoint, the same
+  headless-browser walk-through as before against port 3000 (no Content-Security-Policy
+  violations), and both test suites run inside containers (248 and 14 pass).
+  Two caveats. The sandbox that ran this reaches the internet through a TLS-inspecting proxy,
+  so the test copy of the Dockerfiles had proxy and CA lines added, and base images were
+  pulled from a mirror because Docker Hub rate-limited the sandbox; the committed files do
+  not have those lines and were not built byte-for-byte as committed. And a real load from EIA
+  was not possible from inside a container there, for the same proxy reason.
 - Searched the whole git history for the API key value: no occurrence.
 - Checked that the API key appears in no log and no run record (grep).
 - Not verified: running on Windows (developed in a Linux VM), and `npm install` / `npm run dev`

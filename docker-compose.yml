@@ -1,0 +1,64 @@
+# Everything needed to run Outage Explorer, with only Docker installed:
+#
+#   docker compose up --build        then open http://localhost:3000
+#
+# JDK, Maven, Node and nginx are all inside the images. There is no database server:
+# DuckDB is a library embedded in the API, and the data is Parquet files on the volume below.
+name: outage-explorer
+
+services:
+  api:
+    build:
+      context: ./backend
+    image: outage-explorer-api
+    # EIA_API_KEY, AUTH_TOKEN_SECRET and the optional settings come from .env at the repo root.
+    # The file is optional so the stack still starts without it (a refresh then fails with a
+    # clear message until the key is provided).
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OUTAGE_DATA_DIR: /data
+    volumes:
+      - outage-data:/data
+    ports:
+      - "${API_PORT:-8080}:8080"
+    healthcheck:
+      # The JRE image has no curl or wget; bash can open the socket itself.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./web
+    image: outage-explorer-web
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-3000}:80"
+    restart: unless-stopped
+
+  # Test suites, run inside containers:  docker compose --profile test build
+  # (the build of each image IS the test run; a failing test fails the build)
+  backend-tests:
+    profiles: ["test"]
+    build:
+      context: ./backend
+      target: test
+    image: outage-explorer-backend-tests
+  web-tests:
+    profiles: ["test"]
+    build:
+      context: ./web
+      target: test
+    image: outage-explorer-web-tests
+
+volumes:
+  # Raw Parquet, the model and the run log. Survives `docker compose down`;
+  # `docker compose down -v` deletes it (the data can always be re-loaded from EIA).
+  outage-data:

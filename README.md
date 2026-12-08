@@ -30,6 +30,37 @@ Step 1 can be skipped: the service starts without data, and signing in as `admin
 
 `.env` and `data/` are git-ignored. Secrets are only ever read from the environment (or `.env`).
 
+### Or with Docker only
+
+No JDK, Maven or Node needed on the machine; they are inside the images.
+
+```
+cp .env.example .env                 # put your key in EIA_API_KEY
+docker compose up --build            # then open http://localhost:3000
+```
+
+Sign in as `admin` and press "Refresh data" for the first load. The API is also published on
+http://localhost:8080. Ports can be changed with `WEB_PORT` and `API_PORT`.
+
+| Command | What it does |
+|---|---|
+| `docker compose up --build` | Builds and starts the API and the web app. |
+| `docker compose run --rm api load --full` | Runs the loader from the command line. Restart the API afterwards (`docker compose restart api`) so it reloads the data; a refresh from the UI does that by itself. |
+| `docker compose run --rm api sql "SELECT * FROM dq_issues LIMIT 5"` | Runs SQL against the stored data. |
+| `docker compose run --rm -v ./findings:/findings:ro api sql /findings/02_anomalies.sql` | Re-runs a findings file. |
+| `docker compose --profile test build` | Runs both test suites inside containers (a failing test fails the build). |
+| `docker compose down` | Stops everything; the data volume is kept. `down -v` deletes it. |
+
+What is in the containers:
+
+| Image | Built from | Contains at run time |
+|---|---|---|
+| `outage-explorer-api` | `maven:3.9-eclipse-temurin-17`, then `eclipse-temurin:17-jre-jammy` | JRE 17 and the application jar (DuckDB is a library inside it), running as a non-root user. |
+| `outage-explorer-web` | `node:22-alpine`, then `nginx:1.28-alpine` | nginx with the built static files; forwards `/api` to the API container. |
+
+There is no database or other server to run: data is Parquet files on the `outage-data`
+volume.
+
 ### Test users
 
 | User | Password | Role | Can do |

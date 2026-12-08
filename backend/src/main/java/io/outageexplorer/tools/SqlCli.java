@@ -38,7 +38,11 @@ public final class SqlCli {
         ParquetStore store = new ParquetStore(dataDir);
         try (Connection db = DriverManager.getConnection("jdbc:duckdb:"); Statement st = db.createStatement()) {
             for (Route route : Route.values()) {
-                st.execute("CREATE VIEW raw_" + route.datasetName() + " AS SELECT * FROM " + store.scanSql(route));
+                // A route with nothing stored yet gets no view, rather than a view that fails to create.
+                if (!store.partitions(route).isEmpty()) {
+                    st.execute("CREATE VIEW raw_" + route.datasetName() + " AS SELECT * FROM "
+                            + store.scanSql(route));
+                }
             }
             for (String dataset : ModelBuilder.DATASETS) {
                 Path file = dataDir.resolve("model").resolve(dataset + ".parquet");
