@@ -88,6 +88,13 @@ export interface RefreshJob {
   model?: { rows: Record<string, number>; issuesByCheck: Record<string, number> };
 }
 
+export interface ServiceStatus {
+  dataThrough?: string;
+  dataAgeDays?: number;
+  loadedAt?: string;
+  alerts: { level: "error" | "warning"; code: string; message: string }[];
+}
+
 /** A failed call. `status` 0 means the backend could not be reached at all. */
 export class ApiError extends Error {
   constructor(
@@ -182,6 +189,8 @@ export const api = {
   },
 
   query: (sql: string) => request<QueryResult>("/api/query", { method: "POST", body: JSON.stringify({ sql }) }),
+
+  status: () => request<ServiceStatus>("/api/status"),
 
   startRefresh: (mode: "incremental" | "full") =>
     request<RefreshJob>("/api/refresh", { method: "POST", body: JSON.stringify({ mode }) }),

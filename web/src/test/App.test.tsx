@@ -34,6 +34,10 @@ function backend(routes: Record<string, Handler>) {
     const url = String(input);
     calls.push({ url, init });
     const key = Object.keys(routes).find((path) => url === path || url.startsWith(`${path}?`));
+    if (!key && url === "/api/status") {
+      // every signed-in page asks for the service status; quiet unless a test says otherwise
+      return new Response(JSON.stringify({ alerts: [] }), { status: 200 });
+    }
     if (!key) throw new Error(`unexpected request to ${url}`);
     const { status = 200, body } = routes[key](init, url);
     return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -301,35 +305,113 @@ describe("SQL box", () => {
   });
 });
 
-describe("insight view", () => {
-  it("draws the trend, shows the latest values and lists the metric's caveats", async () => {
-    signedIn("VIEWER");
+describe("dashboard", () => {
+  const sqlOf = (init?: RequestInit) => JSON.parse(String(init?.body)).sql as string;
+  const sent = () => calls.filter((call) => call.url === "/api/query").map((call) => sqlOf(call.init));
+  const result = (rows: unknown[][], columns = ["bucket", "share", "share_excl_long", "outage_mw", "capacity_mw", "units_offline", "units_listed"]) => ({
+    body: { columns: columns.map((name) => ({ name, type: "DOUBLE" })), rows, rowCount: rows.length, truncated: false, maxRows: 1000, elapsedMs: 1, datasets: [] },
+  });
+
+  /** A backend that answers the dashboard's four kinds of query by looking at the SQL. */
+  function dashboardBackend(datasets: unknown[]) {
     backend({
       "/api/datasets/metric_fleet_offline_daily": () => ({ body: NATIONAL }),
-      "/api/datasets": () => ({ body: [NATIONAL] }),
+      "/api/datasets": () => ({ body: datasets }),
       "/api/query": (init) => {
-        const sql = JSON.parse(String(init?.body)).sql as string;
-        return sql.includes("LIMIT 1")
-          ? { body: { columns: [], rows: [["2026-12-07", 7.472, 6.7116, 7476.2, 100056.7, 7, 95]], rowCount: 1, truncated: false, maxRows: 1000, elapsedMs: 1, datasets: [] } }
-          : {
-              body: {
-                columns: [{ name: "period", type: "VARCHAR" }, { name: "offline_share_pct", type: "DOUBLE" }, { name: "excl_long_outage_pct", type: "DOUBLE" }],
-                rows: [["2026-12-05", 8.4, 7.6], ["2026-12-06", null, null], ["2026-12-07", 7.47, 6.71]],
-                rowCount: 3, truncated: false, maxRows: 1000, elapsedMs: 1, datasets: [],
-              },
-            };
+        const sql = sqlOf(init);
+        if (sql.includes("min(period)")) return result([["2007-01-01", "2026-12-07"]], ["min", "max"]);
+        if (sql.includes("FROM dim_facility ORDER BY")) return result([["46", "Browns Ferry", true], ["628", "Crystal River", false]], ["facility_id", "facility_name", "is_active"]);
+        if (sql.includes("gw_days")) return result([["Browns Ferry", 120.5], ["Vogtle", 80]], ["label", "gw_days"]);
+        return result([["2026-12-05", 8.4, 7.6, 8400, 100000, 7, 95], ["2026-12-07", 7.47, 6.71, 7476, 100056.7, 7, 95]]);
       },
     });
+  }
+
+  it("draws every chart from one query and keeps the gap where a day was not published", async () => {
+    signedIn("VIEWER");
+    dashboardBackend([NATIONAL]);
     open("/insight");
 
-    expect(await screen.findByText("7.47%")).toBeInTheDocument();
-    expect(screen.getByText("6.71%")).toBeInTheDocument();
-    const chart = await screen.findByRole("img", { name: /Line chart/ });
-    // a day without data breaks the line: two separate segments, not one line drawn across the gap
-    const firstLine = chart.querySelector("path")!.getAttribute("d")!;
-    expect(firstLine.match(/M/g)).toHaveLength(2);
-    expect(firstLine).not.toContain("L");
-    expect(screen.getByText("Seasonal denominator.")).toBeInTheDocument();
-    expect(screen.getByText("Show these values as a table")).toBeInTheDocument();
+    const charts = await screen.findAllByRole("img", { name: /Line chart/ });
+    expect(charts).toHaveLength(4);
+    // 2026-12-06 has no row: each line is two separate points, never a segment drawn across the gap
+    for (const chart of charts) {
+      const line = chart.querySelector("path")!.getAttribute("d")!;
+      expect(line.match(/M/g)).toHaveLength(2);
+      expect(line).not.toContain("L");
+    }
+    expect(screen.getByText("7.47%")).toBeInTheDocument();
+    expect(sent().filter((sql) => sql.includes("date_trunc"))).toHaveLength(1);
+  });
+
+  it("gives a Viewer the national source only: no facility filter, no ranking, no detail tables in the SQL", async () => {
+    signedIn("VIEWER");
+    dashboardBackend([NATIONAL]);
+    open("/insight");
+
+    await screen.findAllByRole("img", { name: /Line chart/ });
+    expect(screen.queryByLabelText("Facility")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Facilities with the most capacity offline/)).not.toBeInTheDocument();
+    for (const sql of sent()) {
+      expect(sql).toContain("metric_fleet_offline_daily");
+      expect(sql).not.toMatch(/fact_generator_outage|dim_facility|fact_facility_outage/);
+    }
+  });
+
+  it("applies one change of filter to every chart, the ranking included", async () => {
+    signedIn("ANALYST");
+    dashboardBackend([NATIONAL, DETAIL, { ...DETAIL, name: "dim_facility" }]);
+    open("/insight");
+
+    await screen.findByText("Facilities with the most capacity offline (GW-days in range)");
+    calls.length = 0;
+    await userEvent.selectOptions(screen.getByLabelText("Facility"), "46");
+
+    expect(await screen.findByText("Capacity offline by unit of Browns Ferry (GW-days in range)")).toBeInTheDocument();
+    let queries = sent();
+    expect(queries).toHaveLength(2); // the trend and the ranking, nothing else
+    for (const sql of queries) {
+      expect(sql).toContain("facility_id = '46'");
+      expect(sql).toContain("BETWEEN DATE '2025-12-08' AND DATE '2026-12-07'");
+    }
+
+    calls.length = 0;
+    await userEvent.click(screen.getByRole("button", { name: "5 years" }));
+    await waitFor(() => expect(sent()).toHaveLength(2));
+    queries = sent();
+    for (const sql of queries) {
+      expect(sql).toContain("facility_id = '46'"); // the facility filter survived the range change
+      expect(sql).toContain("BETWEEN DATE '2021-12-09' AND DATE '2026-12-07'");
+    }
+    expect(queries.find((sql) => sql.includes("date_trunc"))).toContain("date_trunc('week'");
+    expect(screen.getAllByRole("img", { name: /Line chart/ })).toHaveLength(4);
+  });
+
+  it("refuses a granularity that would exceed the row limit instead of drawing a cut-off chart", async () => {
+    signedIn("VIEWER");
+    dashboardBackend([NATIONAL]);
+    open("/insight");
+
+    await screen.findAllByRole("img", { name: /Line chart/ });
+    await userEvent.click(screen.getByRole("button", { name: "All" }));
+
+    const daily = within(screen.getByLabelText("Granularity")).getByRole("option", { name: "Daily" }) as HTMLOptionElement;
+    expect(daily.disabled).toBe(true);
+    expect((within(screen.getByLabelText("Granularity")).getByRole("option", { name: "Weekly" }) as HTMLOptionElement).disabled).toBe(true);
+    expect((within(screen.getByLabelText("Granularity")).getByRole("option", { name: "Monthly" }) as HTMLOptionElement).disabled).toBe(false);
+  });
+});
+
+describe("status banner", () => {
+  it("shows what the backend says the user should know", async () => {
+    signedIn("ADMIN");
+    backend({
+      "/api/status": () => ({ body: { dataThrough: "2026-12-01", alerts: [{ level: "error", code: "REFRESH_FAILED", message: "The last refresh failed: EIA_API_KEY is not set." }] } }),
+      "/api/datasets": () => ({ body: [NATIONAL] }),
+      "/api/query": () => queryOk,
+    });
+    open("/query");
+
+    expect(await screen.findByText(/The last refresh failed: EIA_API_KEY is not set/)).toBeInTheDocument();
   });
 });

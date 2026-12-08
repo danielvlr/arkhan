@@ -3,6 +3,7 @@ import { api } from "../api";
 import { useAuth } from "../auth";
 import { useAsync } from "../useAsync";
 import { Failure, Loading } from "./States";
+import { StatusBanner } from "./StatusBanner";
 
 export function Layout() {
   const { session, logout } = useAuth();
@@ -14,7 +15,7 @@ export function Layout() {
       <aside className="sidebar">
         <h1>Outage Explorer</h1>
         <nav aria-label="Main">
-          <NavLink to="/insight">Fleet offline share</NavLink>
+          <NavLink to="/insight">Dashboard</NavLink>
           <NavLink to="/query">SQL</NavLink>
           {user.canRefresh && <NavLink to="/refresh">Refresh data</NavLink>}
         </nav>
@@ -40,6 +41,7 @@ export function Layout() {
         </div>
       </aside>
       <main>
+        <StatusBanner />
         <Outlet context={{ datasets: datasets.data ?? [] }} />
       </main>
     </div>

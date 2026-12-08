@@ -12,9 +12,9 @@ export interface Point {
   values: (number | null)[];
 }
 
-const W = 880;
-const H = 320;
-const M = { top: 16, right: 16, bottom: 28, left: 48 };
+const W = 600;
+const H = 230;
+const M = { top: 10, right: 14, bottom: 24, left: 46 };
 
 /** A round step (1, 2, 5 x 10^n) that gives about four intervals, so axis labels are round numbers. */
 function niceStep(max: number): number {
@@ -29,18 +29,47 @@ function niceStep(max: number): number {
  * 2px lines, gaps where data is missing, and a crosshair with a tooltip on hover.
  * Written by hand instead of pulling in a chart library, because this is the only chart.
  */
-export function LineChart({ points, series, unit }: { points: Point[]; series: Series[]; unit: string }) {
-  const [hover, setHover] = useState<number | null>(null);
+export function LineChart({
+  points,
+  series,
+  unit,
+  decimals = 2,
+  fitToData = false,
+  hoverIndex,
+  onHover,
+}: {
+  points: Point[];
+  series: Series[];
+  unit: string;
+  decimals?: number;
+  /**
+   * By default the y-axis starts at zero. For a quantity whose changes are small against its
+   * size (fleet capacity moves by 2% around 100,000 MW) that draws a flat line, so such a chart
+   * may ask for an axis fitted to the data instead; it is a line, not a bar, so no length is
+   * being compared against a baseline.
+   */
+  fitToData?: boolean;
+  /** When given, the hovered point is controlled from outside, so several charts can share one crosshair. */
+  hoverIndex?: number | null;
+  onHover?: (index: number | null) => void;
+}) {
+  const [ownHover, setOwnHover] = useState<number | null>(null);
+  const controlled = onHover !== undefined;
+  const hover = controlled ? (hoverIndex ?? null) : ownHover;
+  const setHover = controlled ? onHover : setOwnHover;
   const svg = useRef<SVGSVGElement>(null);
 
   const { x, y, yTicks, paths, ticks } = useMemo(() => {
-    const max = Math.max(1, ...points.flatMap((p) => p.values.filter((v): v is number => v !== null)));
-    const step = niceStep(max);
-    const yMax = Math.ceil(max / step) * step;
+    const values = points.flatMap((p) => p.values.filter((v): v is number => v !== null));
+    const max = Math.max(1, ...values);
+    const min = fitToData && values.length > 0 ? Math.min(...values) : 0;
+    const step = niceStep(Math.max(max - min, max * 0.01, 1e-9));
+    const yMin = fitToData ? Math.floor(min / step) * step : 0;
+    const yMax = Math.max(Math.ceil(max / step) * step, yMin + step);
     const innerW = W - M.left - M.right;
     const innerH = H - M.top - M.bottom;
     const x = (i: number) => M.left + (points.length <= 1 ? innerW / 2 : (i / (points.length - 1)) * innerW);
-    const y = (v: number) => M.top + innerH - (v / yMax) * innerH;
+    const y = (v: number) => M.top + innerH - ((v - yMin) / (yMax - yMin)) * innerH;
     const paths = series.map((_, s) => {
       let d = "";
       let penDown = false;
@@ -59,9 +88,9 @@ export function LineChart({ points, series, unit }: { points: Point[]; series: S
     const ticks = Array.from({ length: tickCount }, (_, k) =>
       tickCount === 1 ? 0 : Math.round((k / (tickCount - 1)) * (points.length - 1)),
     );
-    const yTicks = Array.from({ length: Math.round(yMax / step) + 1 }, (_, k) => Number((k * step).toFixed(6)));
+    const yTicks = Array.from({ length: Math.round((yMax - yMin) / step) + 1 }, (_, k) => Number((yMin + k * step).toFixed(6)));
     return { x, y, yTicks, paths, ticks };
-  }, [points, series]);
+  }, [points, series, fitToData]);
 
   function onMove(event: MouseEvent<SVGRectElement>) {
     const box = svg.current!.getBoundingClientRect();
@@ -70,26 +99,29 @@ export function LineChart({ points, series, unit }: { points: Point[]; series: S
     setHover(Math.min(points.length - 1, Math.max(0, Math.round(ratio * (points.length - 1)))));
   }
 
-  const hovered = hover === null ? null : points[hover];
+  const hovered = hover === null || hover >= points.length ? null : points[hover];
+  const showLegend = series.length > 1; // a single series is named by the chart's title
 
   return (
     <div className="chart">
-      <ul className="legend" aria-label="Legend">
-        {series.map((s) => (
-          <li key={s.name}>
-            <span className="swatch" style={{ background: s.color }} />
-            {s.name}
-          </li>
-        ))}
-      </ul>
+      {showLegend && (
+        <ul className="legend" aria-label="Legend">
+          {series.map((s) => (
+            <li key={s.name}>
+              <span className="swatch" style={{ background: s.color }} />
+              {s.name}
+            </li>
+          ))}
+        </ul>
+      )}
       <div className="chart-plot">
         <svg ref={svg} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Line chart: ${series.map((s) => s.name).join(" and ")}`}>
           {yTicks.map((t) => (
             <g key={t}>
               <line x1={M.left} x2={W - M.right} y1={y(t)} y2={y(t)} className="grid" />
               <text x={M.left - 8} y={y(t)} className="axis" textAnchor="end" dominantBaseline="middle">
-                {t}
-                {unit}
+                {t >= 10000 ? `${Number((t / 1000).toFixed(1))}k` : t}
+                {unit.trim() === "%" ? "%" : ""}
               </text>
             </g>
           ))}
@@ -128,7 +160,7 @@ export function LineChart({ points, series, unit }: { points: Point[]; series: S
                 v !== null && (
                   <div key={s}>
                     <span className="swatch" style={{ background: series[s].color }} />
-                    {series[s].name}: {v.toFixed(2)}
+                    {series[s].name}: {v.toLocaleString("en-US", { maximumFractionDigits: decimals })}
                     {unit}
                   </div>
                 ),
