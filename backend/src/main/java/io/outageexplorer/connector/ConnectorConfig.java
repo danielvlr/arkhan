@@ -20,7 +20,10 @@ public record ConnectorConfig(
         Duration requestTimeout,
         int lookbackDays,
         double maxRejectRatio,
-        int parallelism) {
+        int parallelism,
+        String kafkaBootstrapServers,
+        String kafkaTopicPrefix,
+        Duration runTimeout) {
 
     public static final String DEFAULT_BASE_URL = "https://api.eia.gov/v2";
     /** EIA caps JSON responses at 5000 rows. */
@@ -38,6 +41,12 @@ public record ConnectorConfig(
         }
         if (parallelism < 1 || parallelism > 8) {
             throw new ConfigException("EIA_PARALLELISM must be between 1 and 8");
+        }
+        if (kafkaBootstrapServers == null || kafkaBootstrapServers.isBlank()) {
+            throw new ConfigException("KAFKA_BOOTSTRAP_SERVERS must not be empty");
+        }
+        if (kafkaTopicPrefix == null || !kafkaTopicPrefix.matches("[A-Za-z0-9._-]+")) {
+            throw new ConfigException("KAFKA_TOPIC_PREFIX may only contain letters, digits, '.', '_' and '-'");
         }
         if (maxRejectRatio < 0 || maxRejectRatio > 1) {
             throw new ConfigException("EIA_MAX_REJECT_RATIO must be between 0 and 1");
@@ -57,7 +66,10 @@ public record ConnectorConfig(
                     Duration.ofSeconds(Long.parseLong(env.getOrDefault("EIA_REQUEST_TIMEOUT_S", "60"))),
                     Integer.parseInt(env.getOrDefault("EIA_LOOKBACK_DAYS", "30")),
                     Double.parseDouble(env.getOrDefault("EIA_MAX_REJECT_RATIO", "0.01")),
-                    Integer.parseInt(env.getOrDefault("EIA_PARALLELISM", "4")));
+                    Integer.parseInt(env.getOrDefault("EIA_PARALLELISM", "4")),
+                    env.getOrDefault("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
+                    env.getOrDefault("KAFKA_TOPIC_PREFIX", "outage"),
+                    Duration.ofSeconds(Long.parseLong(env.getOrDefault("EIA_RUN_TIMEOUT_S", "1800"))));
         } catch (NumberFormatException e) {
             throw new ConfigException("Invalid numeric setting: " + e.getMessage());
         }
@@ -79,7 +91,8 @@ public record ConnectorConfig(
     @Override
     public String toString() {
         return "ConnectorConfig[baseUrl=" + baseUrl + ", dataDir=" + dataDir + ", pageSize=" + pageSize
-                + ", maxAttempts=" + maxAttempts + ", lookbackDays=" + lookbackDays + ", apiKey=***]";
+                + ", maxAttempts=" + maxAttempts + ", lookbackDays=" + lookbackDays + ", parallelism=" + parallelism
+                + ", kafka=" + kafkaBootstrapServers + ", topicPrefix=" + kafkaTopicPrefix + ", apiKey=***]";
     }
 
     public static class ConfigException extends RuntimeException {

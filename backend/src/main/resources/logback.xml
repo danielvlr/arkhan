@@ -4,6 +4,10 @@
       <pattern>%d{HH:mm:ss.SSS} %-5level %logger{20} - %msg%n</pattern>
     </encoder>
   </appender>
+  <!-- Kafka clients print their whole configuration at INFO on every start. -->
+  <logger name="org.apache.kafka" level="WARN"/>
+  <logger name="kafka" level="WARN"/>
+  <logger name="state.change.logger" level="WARN"/>
   <root level="INFO">
     <appender-ref ref="STDOUT"/>
   </root>

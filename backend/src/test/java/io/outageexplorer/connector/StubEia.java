@@ -56,6 +56,13 @@ final class StubEia implements AutoCloseable {
             exchange.getResponseBody().write(bytes);
             exchange.close();
         });
+        // The JDK server handles one request at a time unless given an executor; the connector
+        // calls it from several workers at once.
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool(r -> {
+            Thread thread = new Thread(r, "stub-eia");
+            thread.setDaemon(true);
+            return thread;
+        }));
         server.start();
     }
 
@@ -81,7 +88,7 @@ final class StubEia implements AutoCloseable {
 
     ConnectorConfig config(Path dataDir, int pageSize) {
         return new ConnectorConfig("test-key-123", baseUrl(), dataDir, pageSize, 4, Duration.ofMillis(100),
-                Duration.ZERO, Duration.ofSeconds(5), 30, 0.01, 2);
+                Duration.ZERO, Duration.ofSeconds(5), 30, 0.01, 2, "localhost:9092", "test", Duration.ofSeconds(60));
     }
 
     static String fixture(String name) {

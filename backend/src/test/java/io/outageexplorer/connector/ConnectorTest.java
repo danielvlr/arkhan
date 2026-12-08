@@ -1,6 +1,7 @@
 package io.outageexplorer.connector;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.outageexplorer.connector.RunReport.RouteReport;
 import io.outageexplorer.connector.RunReport.Status;
@@ -22,8 +23,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.kafka.test.condition.EmbeddedKafkaCondition;
+import org.springframework.kafka.test.context.EmbeddedKafka;
 
-/** End-to-end runs of the connector against a stub EIA that paginates like the real one. */
+/**
+ * End-to-end runs of the connector against a stub EIA that paginates like the real one, with the
+ * requests and results really travelling through Kafka: an in-JVM broker started for this class.
+ */
+@EmbeddedKafka(brokerProperties = "group.initial.rebalance.delay.ms=0")
 class ConnectorTest {
 
     @TempDir
@@ -114,9 +121,17 @@ class ConnectorTest {
         return m.find() ? m.group(1) : null;
     }
 
+    /** Each test gets its own topics, so nothing one test leaves on a topic can reach another. */
+    private final String topicPrefix = "t" + System.nanoTime();
+
     private Connector connector(double maxRejectRatio) {
+        return connector(maxRejectRatio, EmbeddedKafkaCondition.getBroker().getBrokersAsString());
+    }
+
+    private Connector connector(double maxRejectRatio, String bootstrapServers) {
         ConnectorConfig config = new ConnectorConfig("test-key-123", stub.baseUrl(), dataDir, 2, 2,
-                Duration.ofMillis(1), Duration.ZERO, Duration.ofSeconds(5), 1, maxRejectRatio, 3);
+                Duration.ofMillis(1), Duration.ZERO, Duration.ofSeconds(5), 1, maxRejectRatio, 3, bootstrapServers,
+                topicPrefix, Duration.ofSeconds(60));
         return new Connector(config, new EiaClient(config, d -> { }), store,
                 Clock.fixed(Instant.parse("2024-01-04T06:00:00Z"), ZoneOffset.UTC));
     }
@@ -293,7 +308,7 @@ class ConnectorTest {
     }
 
     @Test
-    void aFailingWindowKeepsEarlierWindowsAndSaysSo() {
+    void aFailingWindowDoesNotDiscardTheWindowsThatSucceeded() {
         source.get(Route.NATIONAL).add(0, row("2023-06-15", null, null, "3400", "100"));
         source.get(Route.NATIONAL).add(row("2024-01-04", null, null, null, "0")); // bad row in the 2024 window
 
@@ -301,7 +316,7 @@ class ConnectorTest {
 
         RouteReport national = route(report, Route.NATIONAL);
         assertThat(national.ok()).isFalse();
-        assertThat(national.error()).contains("window 2024-01-01..2024-01-04", "1 earlier windows were stored");
+        assertThat(national.error()).contains("window 2024-01-01..2024-01-04", "1 of 2 windows stored");
         assertThat(store.count(Route.NATIONAL)).isEqualTo(1);
         assertThat(national.rowsAfter()).isEqualTo(1);
     }
@@ -325,5 +340,77 @@ class ConnectorTest {
         assertThat(report.status()).isEqualTo(Status.FAILED);
         assertThat(route(report, Route.NATIONAL).error()).contains("data column outage", "schema changed");
         assertThat(stub.requests()).noneMatch(u -> u.contains("/data/"));
+    }
+
+    @Test
+    void failsBeforeCallingEiaWhenKafkaIsNotReachable() {
+        assertThatThrownBy(() -> connector(0.01, "127.0.0.1:1").run(Connector.Mode.FULL))
+                .isInstanceOf(IngestKafka.KafkaUnavailableException.class)
+                .hasMessageContaining("Kafka is not reachable at 127.0.0.1:1");
+        assertThat(stub.requests()).isEmpty();
+        assertThat(Files.exists(dataDir.resolve("raw"))).isFalse();
+    }
+
+    @Test
+    void messagesLeftOnTheTopicsByAnotherRunAreIgnored() throws Exception {
+        // What a run that died would leave behind: a request nobody answered, and a result
+        // carrying rows, both under a run id that is not ours.
+        IngestKafka kafka = new IngestKafka(new ConnectorConfig("k", stub.baseUrl(), dataDir, 2, 2, Duration.ofMillis(1),
+                Duration.ZERO, Duration.ofSeconds(5), 1, 0.01, 3,
+                EmbeddedKafkaCondition.getBroker().getBrokersAsString(), topicPrefix, Duration.ofSeconds(60)));
+        kafka.ensureTopics();
+        try (var producer = kafka.producer()) {
+            producer.send(new org.apache.kafka.clients.producer.ProducerRecord<>(kafka.requestsTopic(), "dead|NATIONAL|1999-01-01",
+                    "{\"runId\":\"dead\",\"route\":\"NATIONAL\",\"start\":\"1999-01-01\",\"end\":\"1999-12-31\"}")).get();
+            producer.send(new org.apache.kafka.clients.producer.ProducerRecord<>(kafka.resultsTopic(), "dead|NATIONAL|1999-01-01",
+                    "{\"type\":\"BATCH\",\"runId\":\"dead\",\"route\":\"NATIONAL\",\"start\":\"1999-01-01\",\"end\":\"1999-12-31\","
+                            + "\"rows\":[{\"period\":\"1999-01-01\",\"capacityMw\":1,\"outageMw\":1}]}")).get();
+            producer.send(new org.apache.kafka.clients.producer.ProducerRecord<>(kafka.requestsTopic(), "junk", "not json")).get();
+        }
+
+        RunReport report = connector(0.01).run(Connector.Mode.FULL);
+
+        assertThat(report.status()).isEqualTo(Status.SUCCESS);
+        assertThat(store.count(Route.NATIONAL)).isEqualTo(3); // the 1999 row was not stored
+        assertThat(stub.requests()).noneMatch(u -> u.contains("1999"));
+    }
+
+    @Test
+    void windowsOfAllRoutesAreExtractedByParallelWorkers() {
+        // 5 years x 3 routes = 15 windows, with every EIA data call held until three of them are
+        // in flight at once. With a single worker this would never be released and the run
+        // would time out; with the configured three workers it completes.
+        for (int year = 2019; year <= 2023; year++) {
+            source.get(Route.NATIONAL).add(0, row(year + "-06-01", null, null, "3400", "0"));
+            source.get(Route.FACILITY).add(0, row(year + "-06-01", "46", null, "2335", "0"));
+            source.get(Route.GENERATOR).add(0, row(year + "-06-01", "46", "1", "1100", "0"));
+        }
+        java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger peak = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CountDownLatch threeAtOnce = new java.util.concurrent.CountDownLatch(3);
+        stub.respondWith(uri -> {
+            if (!uri.contains("/data/")) {
+                return serve(uri);
+            }
+            peak.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+            threeAtOnce.countDown();
+            try {
+                threeAtOnce.await(20, java.util.concurrent.TimeUnit.SECONDS);
+                return serve(uri);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return Reply.status(500, "interrupted");
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        });
+
+        RunReport report = connector(0.01).run(Connector.Mode.FULL);
+
+        assertThat(report.status()).isEqualTo(Status.SUCCESS);
+        assertThat(peak.get()).isGreaterThanOrEqualTo(3);
+        assertThat(store.count(Route.NATIONAL)).isEqualTo(8);
+        assertThat(store.count(Route.GENERATOR)).isEqualTo(14);
+        assertThat(store.partitions(Route.FACILITY)).containsExactly(2019, 2020, 2021, 2022, 2023, 2024);
     }
 }

@@ -17,7 +17,8 @@ public class EiaRefreshRunner implements RefreshRunner {
 
     private static final List<String> SETTINGS = List.of("EIA_API_KEY", "EIA_BASE_URL", "EIA_PAGE_SIZE",
             "EIA_MAX_ATTEMPTS", "EIA_BASE_BACKOFF_MS", "EIA_MIN_REQUEST_INTERVAL_MS", "EIA_REQUEST_TIMEOUT_S",
-            "EIA_LOOKBACK_DAYS", "EIA_MAX_REJECT_RATIO", "EIA_PARALLELISM");
+            "EIA_LOOKBACK_DAYS", "EIA_MAX_REJECT_RATIO", "EIA_PARALLELISM", "EIA_RUN_TIMEOUT_S",
+            "KAFKA_BOOTSTRAP_SERVERS", "KAFKA_TOPIC_PREFIX");
 
     private final Environment environment;
     private final QueryEngine engine;

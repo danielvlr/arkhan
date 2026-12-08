@@ -10,7 +10,7 @@ import java.util.Arrays;
 /**
  * Command-line entry point: {@code ConnectorCli [--full] [--from YYYY-MM-DD] [--to YYYY-MM-DD]}.
  * Exit codes: 0 success, 1 failed, 2 partial, 3 configuration error, 4 already running,
- * 5 data loaded but the model rebuild failed.
+ * 5 data loaded but the model rebuild failed, 6 Kafka not reachable.
  */
 public final class ConnectorCli {
 
@@ -45,6 +45,9 @@ public final class ConnectorCli {
         } catch (Connector.AlreadyRunningException e) {
             System.err.println(e.getMessage());
             return 4;
+        } catch (IngestKafka.KafkaUnavailableException e) {
+            System.err.println(e.getMessage());
+            return 6;
         }
         System.out.printf("%nRun %s: %s%n", report.runId(), report.status());
         for (RouteReport r : report.routes()) {
