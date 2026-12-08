@@ -6,7 +6,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /** Everything configurable about the service. Bound from application.yml and the environment. */
 @ConfigurationProperties(prefix = "app")
-public record AppProperties(String dataDir, Auth auth, Query query) {
+public record AppProperties(String dataDir, Auth auth, Query query, Monitoring monitoring) {
+
+    public record Monitoring(String metricsToken, int staleAfterDays) {}
 
     public record Auth(String tokenSecret, Duration tokenTtl, List<SeedUser> users) {}
 

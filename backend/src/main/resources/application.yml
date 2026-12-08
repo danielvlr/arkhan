@@ -14,12 +14,22 @@ management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: health,prometheus
   endpoint:
     health:
       show-details: never
 
+  metrics:
+    tags:
+      application: outage-explorer
+
 app:
+  monitoring:
+    # Prometheus must send this as a bearer token to read /actuator/prometheus.
+    # Empty = the metrics endpoint is closed to everyone.
+    metrics-token: ${METRICS_TOKEN:}
+    # The data is called stale when its latest day is older than this.
+    stale-after-days: 3
   # Empty = data/ at the repository root (same rule as the loader).
   data-dir: ${OUTAGE_DATA_DIR:}
   auth:

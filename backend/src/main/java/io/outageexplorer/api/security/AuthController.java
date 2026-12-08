@@ -1,6 +1,7 @@
 package io.outageexplorer.api.security;
 
 import io.outageexplorer.api.error.ApiException;
+import io.outageexplorer.api.monitoring.AppMetrics;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import java.time.Instant;
@@ -30,8 +31,10 @@ public class AuthController {
     private final UserStore users;
     private final TokenService tokens;
     private final AccessPolicy policy;
+    private final AppMetrics metrics;
 
-    public AuthController(UserStore users, TokenService tokens, AccessPolicy policy) {
+    public AuthController(UserStore users, TokenService tokens, AccessPolicy policy, AppMetrics metrics) {
+        this.metrics = metrics;
         this.users = users;
         this.tokens = tokens;
         this.policy = policy;
@@ -41,9 +44,11 @@ public class AuthController {
     public LoginResponse login(@Valid @RequestBody LoginRequest request) {
         AppUser user = users.authenticate(request.username(), request.password()).orElseThrow(() -> {
             log.warn("Failed login for username '{}'", request.username());
+            metrics.login("failure");
             // Same answer for an unknown user and a wrong password.
             return new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS", "Wrong username or password");
         });
+        metrics.login("success");
         TokenService.IssuedToken token = tokens.issue(user);
         return new LoginResponse(token.value(), "Bearer", token.expiresAt(), view(user));
     }

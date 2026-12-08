@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -46,11 +47,13 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
  */
 @SpringBootTest
 @AutoConfigureMockMvc
+@AutoConfigureObservability // Spring Boot switches metric exporters off in tests unless asked
 @Import(ApiTestSupport.Fakes.class)
 public abstract class ApiTestSupport {
 
     public static final String SECRET = "SECRET-PLANT-ALPHA";
     public static final String TOKEN_SECRET = "test-signing-secret-that-is-32-bytes-long!!";
+    public static final String METRICS_TOKEN = "test-scrape-token";
     protected static final Path DATA_DIR = createDataDir();
 
     @Autowired
@@ -64,6 +67,7 @@ public abstract class ApiTestSupport {
     static void properties(DynamicPropertyRegistry registry) {
         registry.add("app.data-dir", DATA_DIR::toString);
         registry.add("app.auth.token-secret", () -> TOKEN_SECRET);
+        registry.add("app.monitoring.metrics-token", () -> METRICS_TOKEN);
         registry.add("app.query.max-rows", () -> 5);
         registry.add("app.query.timeout-seconds", () -> 1);
         registry.add("app.query.max-page-size", () -> 20);

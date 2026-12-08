@@ -60,6 +60,7 @@ public class QueryEngine {
     private final Catalog catalog;
     private final AccessPolicy policy;
     private final Path modelDir;
+    private final List<Runnable> reloadListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private volatile State state;
 
     public QueryEngine(AppProperties properties, Catalog catalog, AccessPolicy policy) {
@@ -109,6 +110,12 @@ public class QueryEngine {
             previous.sandboxes().values().stream().distinct().forEach(QueryEngine::closeQuietly);
         }
         log.info("Query engine loaded {} datasets from {}", tables.size(), modelDir);
+        reloadListeners.forEach(Runnable::run);
+    }
+
+    /** Registers something to run after every reload (the data-health metrics). */
+    public void onReload(Runnable listener) {
+        reloadListeners.add(listener);
     }
 
     private DuckDBConnection buildSandbox(Set<String> datasets, Map<String, TableInfo> tables) throws SQLException {

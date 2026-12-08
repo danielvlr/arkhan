@@ -3,6 +3,7 @@ package io.outageexplorer.api.security;
 import io.outageexplorer.api.catalog.DatasetDef;
 import io.outageexplorer.api.catalog.Sensitivity;
 import io.outageexplorer.api.error.ApiException;
+import io.outageexplorer.api.monitoring.AppMetrics;
 import java.util.Map;
 import java.util.Set;
 import org.slf4j.Logger;
@@ -30,6 +31,12 @@ public class AccessPolicy {
 
     private static final Set<Role> MAY_REFRESH = Set.of(Role.ADMIN);
 
+    private final AppMetrics metrics;
+
+    public AccessPolicy(AppMetrics metrics) {
+        this.metrics = metrics;
+    }
+
     public boolean canRead(Role role, DatasetDef dataset) {
         return READABLE.getOrDefault(role, Set.of()).contains(dataset.sensitivity());
     }
@@ -42,6 +49,7 @@ public class AccessPolicy {
     public void requireRead(AppUser user, DatasetDef dataset) {
         if (!canRead(user.role(), dataset)) {
             log.warn("DENIED user={} role={} dataset={}", user.username(), user.role(), dataset.name());
+            metrics.accessDenied(user.role().name(), "dataset");
             throw ApiException.forbidden("Your role (" + user.role() + ") does not have access to dataset '"
                     + dataset.name() + "'");
         }
@@ -51,6 +59,7 @@ public class AccessPolicy {
     public void requireRefresh(AppUser user) {
         if (!canRefresh(user.role())) {
             log.warn("DENIED user={} role={} action=refresh", user.username(), user.role());
+            metrics.accessDenied(user.role().name(), "refresh");
             throw ApiException.forbidden("Your role (" + user.role() + ") may not refresh the data");
         }
     }

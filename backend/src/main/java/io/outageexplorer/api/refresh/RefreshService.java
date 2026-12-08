@@ -1,6 +1,7 @@
 package io.outageexplorer.api.refresh;
 
 import io.outageexplorer.api.error.ApiException;
+import io.outageexplorer.api.monitoring.AppMetrics;
 import io.outageexplorer.api.query.QueryEngine;
 import io.outageexplorer.api.security.AccessPolicy;
 import io.outageexplorer.api.security.AppUser;
@@ -60,8 +61,10 @@ public class RefreshService {
         return thread;
     });
     private final Deque<Job> jobs = new ArrayDeque<>();
+    private final AppMetrics metrics;
 
-    public RefreshService(AccessPolicy policy, RefreshRunner runner, QueryEngine engine) {
+    public RefreshService(AccessPolicy policy, RefreshRunner runner, QueryEngine engine, AppMetrics metrics) {
+        this.metrics = metrics;
         this.policy = policy;
         this.runner = runner;
         this.engine = engine;
@@ -80,6 +83,7 @@ public class RefreshService {
             jobs.removeLast();
         }
         log.info("REFRESH started job={} mode={} by={}", job.id(), mode, user.username());
+        metrics.refreshStarted();
         executor.submit(() -> execute(job, mode));
         return job;
     }
@@ -88,6 +92,11 @@ public class RefreshService {
         policy.requireRefresh(user);
         return jobs.stream().filter(job -> job.id().equals(id)).findFirst()
                 .orElseThrow(() -> ApiException.notFound("JOB_NOT_FOUND", "No refresh job with id '" + id + "'"));
+    }
+
+    /** The most recent job, for the service's own status reporting (no user involved). */
+    public synchronized java.util.Optional<Job> latest() {
+        return java.util.Optional.ofNullable(jobs.peekFirst());
     }
 
     public synchronized List<Job> recent(AppUser user) {
@@ -119,6 +128,11 @@ public class RefreshService {
             message = e.getMessage();
         }
         log.info("REFRESH finished job={} status={}", job.id(), status);
+        Instant finishedAt = Instant.now();
+        long rejected = load == null ? 0 : load.routes().stream().mapToLong(RunReport.RouteReport::rejected).sum();
+        long routesFailed = load == null ? 0 : load.routes().stream().filter(r -> !r.ok()).count();
+        metrics.refreshFinished(status.name(), java.time.Duration.between(job.startedAt(), finishedAt), rejected,
+                routesFailed, finishedAt.getEpochSecond());
         finish(new Job(job.id(), status, job.mode(), job.requestedBy(), job.startedAt(), Instant.now(), message,
                 load, model));
     }

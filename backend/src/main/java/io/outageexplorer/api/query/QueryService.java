@@ -4,6 +4,7 @@ import io.outageexplorer.api.AppProperties;
 import io.outageexplorer.api.catalog.Catalog;
 import io.outageexplorer.api.catalog.DatasetDef;
 import io.outageexplorer.api.error.ApiException;
+import io.outageexplorer.api.monitoring.AppMetrics;
 import io.outageexplorer.api.query.QueryEngine.Column;
 import io.outageexplorer.api.security.AccessPolicy;
 import io.outageexplorer.api.security.AppUser;
@@ -46,9 +47,11 @@ public class QueryService {
     private final AccessPolicy policy;
     private final QueryEngine engine;
     private final AppProperties.Query limits;
+    private final AppMetrics metrics;
 
     public QueryService(SqlInspector inspector, Catalog catalog, AccessPolicy policy, QueryEngine engine,
-            AppProperties properties) {
+            AppProperties properties, AppMetrics metrics) {
+        this.metrics = metrics;
         this.inspector = inspector;
         this.catalog = catalog;
         this.policy = policy;
@@ -57,6 +60,26 @@ public class QueryService {
     }
 
     public QueryResult run(AppUser user, String sql) {
+        long started = System.nanoTime();
+        String outcome = "failed";
+        try {
+            QueryResult result = execute(user, sql);
+            outcome = "ok";
+            return result;
+        } catch (ApiException e) {
+            outcome = switch (e.code()) {
+                case "FORBIDDEN" -> "forbidden";
+                case "INVALID_SQL" -> "invalid";
+                case "QUERY_TIMEOUT" -> "timeout";
+                default -> "failed";
+            };
+            throw e;
+        } finally {
+            metrics.query(user.role().name(), outcome, java.time.Duration.ofNanos(System.nanoTime() - started));
+        }
+    }
+
+    private QueryResult execute(AppUser user, String sql) {
         if (sql == null || sql.isBlank()) {
             throw new InvalidSqlException("SQL is empty");
         }

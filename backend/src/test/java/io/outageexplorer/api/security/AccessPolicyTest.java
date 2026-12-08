@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.outageexplorer.api.catalog.DatasetDef;
 import io.outageexplorer.api.catalog.Sensitivity;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.outageexplorer.api.error.ApiException;
+import io.outageexplorer.api.monitoring.AppMetrics;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -15,7 +17,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 /** The whole permission matrix in one place. If a rule changes, this is the test that should change with it. */
 class AccessPolicyTest {
 
-    private final AccessPolicy policy = new AccessPolicy();
+    private final AccessPolicy policy = new AccessPolicy(new AppMetrics(new SimpleMeterRegistry()));
 
     private static DatasetDef dataset(Sensitivity sensitivity) {
         return new DatasetDef("d", "D", "", sensitivity, "", List.of(), null, null, Map.of(), null);

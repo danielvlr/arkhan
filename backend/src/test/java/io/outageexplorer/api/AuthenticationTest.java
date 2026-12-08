@@ -27,6 +27,7 @@ class AuthenticationTest extends ApiTestSupport {
     @ParameterizedTest
     @CsvSource({
         "GET, /api/me",
+        "GET, /api/status",
         "GET, /api/datasets",
         "GET, /api/datasets/fact_national_outage",
         "GET, /api/datasets/fact_national_outage/rows",
