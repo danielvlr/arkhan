@@ -15,7 +15,7 @@ wrapper in `backend/`. A free EIA API key: https://www.eia.gov/opendata/register
 cp .env.example .env                 # put your key in EIA_API_KEY
 
 cd backend
-./mvnw -q compile exec:java          # 1. load the data and build the model (about 2 minutes the first time)
+./mvnw -q compile exec:java          # 1. load the data and build the model (a few minutes the first time)
 ./mvnw spring-boot:run               # 2. start the API on http://localhost:8080
 
 cd ../web                            # in a second terminal
@@ -125,8 +125,8 @@ Columns: `period DATE`, `facility_id`, `facility_name`, `generator_id` (where th
 `capacity_mw`, `outage_mw`, `percent_outage` (all `DOUBLE`), plus `_ingested_at` and `_run_id`
 of the run that first stored the row's current values.
 
-A full first load is about 240 requests and takes roughly two minutes with the default
-parallelism. `--from YYYY-MM-DD` / `--to YYYY-MM-DD` restrict the range.
+A full first load is about 240 requests. With `EIA_PARALLELISM=8` it took about two minutes
+here; the default is 4 and was not timed for a full load. `--from YYYY-MM-DD` / `--to YYYY-MM-DD` restrict the range.
 
 Loaded on 2026-12-07 (2007-01-01 to 2026-12-07): national 7,280 rows, facility 440,154,
 generator 718,172.

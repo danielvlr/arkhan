@@ -65,6 +65,13 @@ Working log. Daniel: review and complete before submitting.
     was working. The mistake was in the check, not in the app; noted because a failing check
     is not evidence of a failing product until it has been read.
 
+12. **A repository that only worked where it was written.** Two problems appeared only when
+    the repository was cloned into an empty directory and the README followed from the top:
+    `./mvnw` was not executable (committed from a filesystem without the executable bit), and
+    one test failed because test classes ran in a different order and it had assumed a shared
+    fake was untouched. Neither showed in the working tree, where all 248 tests passed every
+    time.
+
 ## Verification beyond "it ran"
 
 - 248 backend tests and 14 web component tests: HTTP behaviour against a local stub server (pagination, retry, 403, 429,
@@ -95,6 +102,10 @@ Working log. Daniel: review and complete before submitting.
   refresh was exercised earlier through the API.
 - The service was started on an empty data directory to confirm the documented behaviour
   (datasets listed as unavailable, queries answer 503 `DATA_NOT_LOADED`).
+- Fresh clone into an empty directory, then the README from the top: backend tests through the
+  Maven wrapper (248 pass), the loader (a short date range, to check paths and `.env` lookup),
+  `npm install`, web tests (14 pass) and the production build.
+- Searched the whole git history for the API key value: no occurrence.
 - Checked that the API key appears in no log and no run record (grep).
 - Not verified: running on Windows (developed in a Linux VM), and `npm install` / `npm run dev`
   on Windows.

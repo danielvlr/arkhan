@@ -65,7 +65,7 @@ export function RefreshPage() {
         <h2>Refresh data</h2>
         <p className="muted">
           Loads from the EIA API, rebuilds the model and reloads what queries see. Incremental re-reads the last 30 days; full
-          re-reads the whole history (about two minutes).
+          re-reads the whole history (a few minutes).
         </p>
       </header>
 
