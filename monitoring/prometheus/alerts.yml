@@ -1,0 +1,92 @@
+# Alert rules. Every metric named here is defined in
+# backend/src/main/java/io/outageexplorer/api/monitoring/AppMetrics.java
+# (or comes from Spring Boot: up, http_server_requests_*).
+groups:
+  - name: service
+    rules:
+      - alert: ApiDown
+        expr: up{job="outage-explorer-api"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "The Outage Explorer API is not answering scrapes"
+          description: "Prometheus could not scrape the API for 1 minute. Users cannot sign in or query."
+
+      - alert: ApiServerErrors
+        expr: sum(rate(http_server_requests_seconds_count{job="outage-explorer-api", status=~"5.."}[5m])) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The API is returning 5xx responses"
+          description: "More than 3 server errors per minute over the last 5 minutes."
+
+      - alert: SlowQueries
+        expr: >
+          histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{job="outage-explorer-api", uri="/api/query"}[10m]))) > 5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "SQL requests are slow"
+          description: "95% of /api/query requests took more than 5 seconds over the last 10 minutes."
+
+  - name: data
+    rules:
+      - alert: NoDataLoaded
+        expr: outage_data_latest_period_timestamp_seconds == 0
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "The service has no data"
+          description: "No model has been loaded for 10 minutes. An Admin needs to run a refresh."
+
+      - alert: DataStale
+        # EIA publishes daily. Three days without a new day means refreshes are not being run,
+        # or EIA has stopped publishing.
+        expr: outage_data_latest_period_timestamp_seconds > 0 and (time() - outage_data_latest_period_timestamp_seconds) > 3 * 86400
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "Outage data is more than 3 days old"
+          description: "The latest day in the served data is {{ $value | humanizeDuration }} old."
+
+      - alert: RefreshFailed
+        expr: outage_refresh_last_succeeded == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "The last data refresh failed or was partial"
+          description: "See the Refresh screen (Admin) or data/_meta/runs.jsonl for which route failed and why."
+
+      - alert: RowsRejected
+        expr: outage_refresh_last_rows_rejected > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "The last refresh rejected {{ $value }} rows"
+          description: "EIA sent rows that failed validation. They are in data/rejected/. A change in the source format usually starts like this."
+
+      - alert: DataQualityErrors
+        # 'error' findings mean the three EIA grains contradict each other or a value is
+        # impossible. This has never happened on real data; if it does, numbers cannot be trusted.
+        expr: sum(outage_dq_findings{severity="error"}) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} data-quality errors in the served data"
+          description: "Query the dq_issues dataset for the details."
+
+  - name: security
+    rules:
+      - alert: LoginFailuresBurst
+        expr: sum(increase(outage_logins_total{outcome="failure"}[5m])) > 10
+        labels: { severity: warning }
+        annotations:
+          summary: "Many failed logins"
+          description: "{{ $value | printf \"%.0f\" }} failed logins in 5 minutes. There is no lockout in the application."
+
+      - alert: AccessDeniedBurst
+        expr: sum by (role) (increase(outage_access_denied_total[5m])) > 20
+        labels: { severity: warning }
+        annotations:
+          summary: "A {{ $labels.role }} user keeps asking for data it may not read"
+          description: "{{ $value | printf \"%.0f\" }} requests refused by the access policy in 5 minutes."

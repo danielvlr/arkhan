@@ -1,0 +1,14 @@
+# Used when ALERT_WEBHOOK_URL is not set: alerts are grouped and shown in the Alertmanager UI
+# (and in Grafana), but not sent anywhere.
+route:
+  receiver: ui-only
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+receivers:
+  - name: ui-only
+inhibit_rules:
+  # If the API is down, do not also page for everything that follows from it.
+  - source_matchers: [alertname="ApiDown"]
+    target_matchers: [alertname!="ApiDown"]

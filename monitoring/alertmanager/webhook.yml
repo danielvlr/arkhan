@@ -1,0 +1,17 @@
+# Used when ALERT_WEBHOOK_URL is set: every alert is also POSTed to that URL in Alertmanager's
+# webhook format (works with Slack-compatible relays, Teams relays, PagerDuty, or any HTTP
+# endpoint). __WEBHOOK_URL__ is replaced when the container starts.
+route:
+  receiver: webhook
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+receivers:
+  - name: webhook
+    webhook_configs:
+      - url: "__WEBHOOK_URL__"
+        send_resolved: true
+inhibit_rules:
+  - source_matchers: [alertname="ApiDown"]
+    target_matchers: [alertname!="ApiDown"]
