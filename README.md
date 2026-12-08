@@ -1,40 +1,34 @@
 # Outage Explorer
 
-Explore and query U.S. nuclear outage data from the EIA Open Data API.
+Explore and query U.S. nuclear outage data from the EIA Open Data API, instead of exporting it
+by hand into spreadsheets. Four parts: a data connector, a data model, a secure backend and a
+web app.
 
-Built part by part. Status:
+![Fleet offline share view](docs/screenshots/insight.png)
 
-| Part | Status |
-|---|---|
-| 1. Data connector | done, loaded with real data |
-| 2. Data model & verification | done: see `docs/ER.md`, `FINDINGS.md`, `DECISIONS.md` |
-| 3. Backend service | done |
-| 4. Web application | not started |
+## Quick start
 
-## Requirements
-
-- JDK 17+ (`java -version`). Maven comes from the wrapper in `backend/`.
-- A free EIA API key: https://www.eia.gov/opendata/register.php
-
-## Setup
+Requirements: JDK 17+ and Node 20+ (developed with JDK 17 and Node 22). Maven comes from the
+wrapper in `backend/`. A free EIA API key: https://www.eia.gov/opendata/register.php
 
 ```
-cp .env.example .env      # then put your key in EIA_API_KEY
+cp .env.example .env                 # put your key in EIA_API_KEY
+
 cd backend
-./mvnw test               # Windows: mvnw.cmd test
+./mvnw -q compile exec:java          # 1. load the data and build the model (about 2 minutes the first time)
+./mvnw spring-boot:run               # 2. start the API on http://localhost:8080
+
+cd ../web                            # in a second terminal
+npm install
+npm run dev                          # 3. open http://localhost:5173
 ```
 
-`.env` and `data/` are git-ignored. The key is only ever read from the environment (or `.env`).
+On Windows use `mvnw.cmd` instead of `./mvnw`.
 
-## Run the service
+Step 1 can be skipped: the service starts without data, and signing in as `admin` and pressing
+"Refresh data" does the same load.
 
-```
-cd backend
-./mvnw spring-boot:run        # Windows: mvnw.cmd spring-boot:run
-```
-
-The API listens on http://localhost:8080. It serves whatever is in `data/model/`; load the data
-first (Part 1) or start it empty and let the Admin run a refresh.
+`.env` and `data/` are git-ignored. Secrets are only ever read from the environment (or `.env`).
 
 ### Test users
 
@@ -47,11 +41,62 @@ first (Part 1) or start it empty and let the Admin run a refresh.
 These are seeded demo accounts. The passwords can be overridden with `SEED_*_PASSWORD`, and the
 token signing key with `AUTH_TOKEN_SECRET` (see `.env.example`).
 
+### Tests
+
+```
+cd backend && ./mvnw test            # 248 tests: connector, model, API and authorization
+cd web && npm test                   # 14 component tests
+```
+
+## Architecture
+
+```mermaid
+flowchart LR
+    EIA[EIA API v2<br/>3 nuclear-outage routes] -->|paginated, retried,<br/>validated| CONN[Connector]
+    CONN -->|upsert by natural key| RAW[(data/raw<br/>Parquet by year)]
+    RAW -->|8 SELECTs, full rebuild| MODEL[(data/model<br/>Parquet)]
+    MODEL -->|loaded into memory| SBX[Per-role DuckDB sandboxes<br/>external access off]
+    subgraph Backend [Spring Boot service]
+        AUTH[Login + JWT] --> POL[AccessPolicy]
+        POL --> CAT[Catalog]
+        POL --> PRE[Data preview]
+        POL --> SQL[Read-only SQL<br/>parse, check tables, run]
+        POL --> REF[Refresh job]
+        CAT --> SBX
+        PRE --> SBX
+        SQL --> SBX
+    end
+    REF --> CONN
+    WEB[React web app] -->|/api, bearer token| AUTH
+```
+
+- **One process.** The connector and the model builder are plain Java classes with their own
+  command-line entry points; the service calls the same classes when an Admin refreshes.
+- **Storage is files.** Raw and model data are Parquet on disk. There is no database server.
+  DuckDB is embedded: it writes the Parquet, runs the model SQL and answers queries.
+- **The model is derived.** It is rebuilt from raw after every load and can always be deleted.
+- **Queries never touch the files.** The service copies the model into memory at startup and
+  after each refresh, one sealed database per set of readable datasets.
+
+## Assumptions
+
+- A single analyst team on one machine: one service instance, local disk, a handful of users.
+- EIA publishes once a day and occasionally revises recent days; anything older than 30 days is
+  treated as final unless a full reload is run.
+- The generator route is the most detailed truth EIA offers. Where grains could disagree, the
+  product reports both rather than choosing one (they do not disagree today; see FINDINGS.md).
+- "Facility- or generator-level detail" (what a Viewer must never see) is read broadly: any
+  dataset with facility or generator rows, identifiers or names, and also the data-quality
+  datasets built from them.
+- Authentication only needs to be good enough to demonstrate authorization (the brief says a
+  simplified implementation is fine).
+
 ## Documents
 
 - `FINDINGS.md`: reconciliation of the three grains and the anomalies found, with the queries.
 - `DECISIONS.md`: the open questions of the brief, each with the choice, an alternative and why.
 - `docs/ER.md`: data model, ER diagram, keys, types, metric definition.
+- `PRODUCT.md`: UX decisions, what was left out, what would come next.
 - `NOTES.md`: engineering notes (AI use, what it got wrong, how the work was verified).
 
 ## Part 1: Data connector
@@ -230,6 +275,38 @@ curl -s localhost:8080/api/query -H "Authorization: Bearer $TOKEN" -H 'Content-T
 - No OpenAPI document; the table above is the contract.
 - The whole model is held in memory (one full copy, plus the Viewer's two small datasets).
   Fine for 1.2 million rows; the footprint was not measured.
+
+## Part 4: Web application
+
+`web/` is a React + Vite + TypeScript app with no UI or chart library. In development the Vite
+server forwards `/api` to the backend, so the browser sees one origin.
+
+| Screen | What it does |
+|---|---|
+| Login | Signs in; returns to the page that was asked for. |
+| Datasets (sidebar) | Lists exactly what the backend returns for the signed-in user. |
+| Dataset | Description, columns with types, filters by date and facility, table paginated by the backend. |
+| SQL | Runs one statement, shows rows or the backend's error, warns when the result was cut. History and CSV export. |
+| Fleet offline share | The US-08 metric: latest value, trend chart (12 months daily, 5 years weekly, all history monthly), caveats. |
+| Refresh data (Admin) | Starts a refresh, polls the job, shows the outcome per route. |
+
+Every screen distinguishes loading, empty, error and "not allowed".
+
+![Dataset table](docs/screenshots/dataset.png)
+![SQL box](docs/screenshots/sql.png)
+![Viewer opening a detail dataset by URL](docs/screenshots/viewer-not-allowed.png)
+
+### Known limitations (Part 4)
+
+- The session lives in `sessionStorage`: it survives a reload and ends with the tab. A script
+  injected into the page could read the token; the app renders no HTML from data, which is the
+  mitigation, not a guarantee.
+- No production build is wired into the backend. `npm run build` produces `web/dist`, which
+  would need a static host that forwards `/api`.
+- No SQL autocomplete; dataset names can be inserted from chips above the editor.
+- Light theme only. Keyboard and screen-reader basics are covered (labels, roles, focus
+  outlines, a table alternative to the chart) but no accessibility audit was run.
+- The facility filter takes an id, not a name.
 
 ### Known limitations (Part 2)
 
