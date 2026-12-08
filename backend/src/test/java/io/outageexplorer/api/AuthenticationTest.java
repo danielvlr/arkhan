@@ -94,11 +94,13 @@ class AuthenticationTest extends ApiTestSupport {
         String forgedPayload = Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(payload.replace("VIEWER", "ADMIN").getBytes(StandardCharsets.UTF_8));
         String forged = parts[0] + "." + forgedPayload + "." + parts[2];
+        // The application context is shared with the refresh tests, which may already have run.
+        int loadsBefore = refreshRunner.loads.get();
 
         MvcResult result = mvc.perform(post("/api/refresh").header("Authorization", "Bearer " + forged)).andReturn();
 
         assertThat(status(result)).isEqualTo(401);
-        assertThat(refreshRunner.loads.get()).isZero();
+        assertThat(refreshRunner.loads.get()).isEqualTo(loadsBefore);
     }
 
     @Test
